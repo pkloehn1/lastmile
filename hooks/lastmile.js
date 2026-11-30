@@ -959,10 +959,16 @@ function stop(hookPayload) {
 
 // ------------------------------------------------------------------ core, installer, user commands
 
+// A text file with LF line ends and no byte-order mark, however git checked it out: a Windows clone with
+// core.autocrlf gives the plugin's own files CRLF.
+function readText(textFile) {
+  return fileSystem.readFileSync(textFile, 'utf8').replace(/^﻿/, '').replace(/\r\n?/g, '\n');
+}
+
 function skillCore(skillFile = pathTools.join(PLUGIN_ROOT, 'skills', 'lastmile', 'SKILL.md')) {
   let skillText = '';
   try {
-    skillText = fileSystem.readFileSync(skillFile, 'utf8');
+    skillText = readText(skillFile);
   } catch (error) {
     return '';
   }
@@ -985,7 +991,7 @@ function detectTestSetup(repo) {
   const exists = (name) => fileSystem.existsSync(pathTools.join(repo, name));
   const read = (name) => {
     try {
-      return fileSystem.readFileSync(pathTools.join(repo, name), 'utf8');
+      return readText(pathTools.join(repo, name));
     } catch (error) {
       return '';
     }
@@ -1080,7 +1086,7 @@ function confirmInit(hookPayload, sessionId) {
   const refusal = initRefusal(repo);
   if (refusal) return `Nothing written: ${refusal}.`;
   fileSystem.writeFileSync(plan.path, plan.content, { flag: 'wx' });
-  const written = fileSystem.readFileSync(plan.path, 'utf8');
+  const written = readText(plan.path);
   const treePrint = fingerprint(repo);
   updateState(sessionId, (latest) => {
     delete latest.pending_init;

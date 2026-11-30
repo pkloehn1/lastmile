@@ -713,7 +713,7 @@ test('slash commands: /lastmile:<action> typed by the user is carried out by the
 
 test('skill files: three the model may run, three only the user may, and the gate refuses the model those three', () => {
   for (const action of ['status', 'init', 'on', 'off', 'split', 'init-confirm']) {
-    const skillText = fileSystem.readFileSync(pathTools.join(PLUGIN_ROOT, 'skills', action, 'SKILL.md'), 'utf8');
+    const skillText = fileSystem.readFileSync(pathTools.join(PLUGIN_ROOT, 'skills', action, 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
     const userOnly = ['off', 'split', 'init-confirm'].includes(action);
     assert.match(skillText, new RegExp(`^---\\nname: ${action}\\n`), `${action}: named for /lastmile:${action}`);
     assert.equal(/^disable-model-invocation: true$/m.test(skillText), userOnly, `${action}: user-only is ${userOnly}`);
@@ -861,6 +861,29 @@ test('refusals are short labelled sections: blank lines between them, no line ne
   const core = lastmile.skillCore();
   assert.match(core, /Before every loosening step, write one line to the user naming the action/);
   assert.match(core, /No hook can check that line/);
+});
+
+test('files checked out with CRLF line ends read the same as LF: the core and the installer detection', () => {
+  const toCrlf = (text) => text.replace(/\r?\n/g, '\r\n');
+  const crlfSkill = pathTools.join(scratch, 'crlf-SKILL.md');
+  const skillText = fileSystem.readFileSync(pathTools.join(PLUGIN_ROOT, 'skills', 'lastmile', 'SKILL.md'), 'utf8');
+  fileSystem.writeFileSync(crlfSkill, `﻿${toCrlf(skillText)}`);
+  const core = lastmile.skillCore();
+  assert.ok(core.startsWith('## Core') && core.includes('Did I run the thing'));
+  assert.equal(lastmile.skillCore(crlfSkill), core, 'a CRLF SKILL.md with a byte-order mark gives the same core');
+  assert.ok(!core.includes('\r'));
+  const cases = [
+    [{ Makefile: 'build:\n\ttrue\ntest:\n\ttrue\n' }, ['make test']],
+    [{ Makefile: 'test := ./run\nbuild:\n\ttrue\n' }, []],
+    [{ 'package.json': '{\n  "scripts": {\n    "test": "node --test"\n  }\n}\n' }, ['npm test']],
+    [{ 'pyproject.toml': '[project]\nname = "x"\n\n[tool.pytest.ini_options]\n' }, ['python -m pytest']],
+  ];
+  cases.forEach(([files, expected], index) => {
+    const folder = pathTools.join(scratch, `crlf-detect-${index}`);
+    fileSystem.mkdirSync(folder, { recursive: true });
+    for (const [name, content] of Object.entries(files)) fileSystem.writeFileSync(pathTools.join(folder, name), toCrlf(content));
+    assert.deepEqual(lastmile.detectTestCommands(folder), expected, `CRLF ${Object.keys(files)[0]}`);
+  });
 });
 
 test('the control form run by hand prints a note and changes nothing; the core hands the model the real path', () => {
