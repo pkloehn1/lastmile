@@ -1,5 +1,5 @@
 {
-  "description": "lastmile: no new branch, issue or pull request beside open work; no end of turn whose changes the .lastmile.json commands have not run against; the skill's core at session start and in every subagent",
+  "description": "lastmile: no new branch, issue or pull request beside open work; no end of a main-session turn whose changes the .lastmile.json commands have not run against; the skill's core at session start and in every subagent",
   "hooks": {
     "PreToolUse": [
       {
@@ -27,17 +27,6 @@
       }
     ],
     "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node -e \"require(require('path').join(process.env.CLAUDE_PLUGIN_ROOT,'hooks','lastmile.js')).main('stop')\"",
-            "timeout": 60
-          }
-        ]
-      }
-    ],
-    "SubagentStop": [
       {
         "hooks": [
           {

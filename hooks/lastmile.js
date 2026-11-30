@@ -4,10 +4,11 @@
 // Roles (hook ids, see hooks.metadata.json):
 //   gate      PreToolUse    no new branch, issue or pull request beside open work
 //   record    PostToolUse   stores each successful, unmasked run of a .lastmile.json command
-//   stop      Stop, SubagentStop  blocks once a turn when the tree changed and those commands have not run since
+//   stop      Stop          blocks a main-session turn once when the tree changed and those commands have not run since
 //   session   SessionStart  injects the skill's core; proposes `lastmile init` where there is no .lastmile.json
 //   subagent  SubagentStart injects the same core into each subagent
-//   prompt    UserPromptSubmit  counts turns; consumes `lastmile status|reset|off|split ok|init`
+//   prompt    UserPromptSubmit  counts turns, refreshes each configured repository's starting tree, and consumes
+//             `lastmile status|reset|off|split ok|init|init confirm`
 // Switches: LASTMILE_GATE=remind|off, LASTMILE_DISABLE=<ids>, LASTMILE_SUBAGENT_CREATE=allow.
 // Standard library only. Every role exits 0; only the gate denies, and only once it has recognised a creation.
 
@@ -19,6 +20,8 @@ const DEADLINE_MILLISECONDS = Number(process.env.LASTMILE_DEADLINE_MS || 10000);
 const MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
 const CORE_CHARACTER_CAP = 9000; // under Claude Code's 10,000-character cap on hook output
 const PRUNE_AFTER_DAYS = 14;
+const PROMPT_REFRESH_MILLISECONDS = 8000; // fingerprints at a prompt, well inside the 30 s hook timeout
+const CONTENT_HASH_MAX_BYTES = 1024 * 1024; // untracked files up to this size are hashed by content
 
 function gateMode() {
   const setting = String(process.env.LASTMILE_GATE || '').trim().toLowerCase();
@@ -175,17 +178,21 @@ function normalise(commandText) {
 // planning commands (ECC's /plan, /prp-*) write there, and that is not a change to the work.
 const FINGERPRINT_SCOPE = ['--', '.', ':(exclude).claude'];
 
-function fingerprint(repo) {
-  const status = git(repo, ['status', '--porcelain=v1', '-z', '--untracked-files=all', ...FINGERPRINT_SCOPE], 20000);
+function fingerprint(repo, timeoutMilliseconds = 20000) {
+  const status = git(repo, ['status', '--porcelain=v1', '-z', '--untracked-files=all', ...FINGERPRINT_SCOPE], timeoutMilliseconds);
   if (status.status !== 0) return null;
   const digest = require('node:crypto').createHash('sha256');
   digest.update(git(repo, ['rev-parse', '-q', '--verify', 'HEAD']).output + status.output);
-  digest.update(git(repo, ['diff', '--binary', 'HEAD', ...FINGERPRINT_SCOPE], 20000).output);
+  const diff = git(repo, ['diff', '--binary', 'HEAD', ...FINGERPRINT_SCOPE], timeoutMilliseconds);
+  if (diff.status !== 0 && diff.status !== 128) return null; // 128: no commit yet
+  digest.update(diff.output);
   for (const entry of status.output.split('\0')) {
     if (!entry.startsWith('?? ')) continue;
     try {
-      const fileInfo = fileSystem.statSync(pathTools.join(repo, entry.slice(3)));
-      digest.update(`${entry}${fileInfo.size}${fileInfo.mtimeMs}`);
+      const untrackedFile = pathTools.join(repo, entry.slice(3));
+      const fileInfo = fileSystem.statSync(untrackedFile);
+      digest.update(entry);
+      digest.update(fileInfo.size <= CONTENT_HASH_MAX_BYTES ? fileSystem.readFileSync(untrackedFile) : `${fileInfo.size}${fileInfo.mtimeMs}`);
     } catch (error) { /* removed meanwhile */ }
   }
   return digest.digest('hex');
@@ -674,20 +681,16 @@ function record(hookPayload) {
   const toolInput = hookPayload.tool_input || {};
   const state = loadState(sessionId);
   if (['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(toolName)) {
+    // An edit in a configured repository the state does not hold (never seen, or dropped at a prompt) registers it as changed.
     const editedFile = String(toolInput.file_path || toolInput.notebook_path || '');
     const repo = editedFile ? repoRoot(pathTools.dirname(editedFile)) : '';
-    if (repo) {
-      const currentTurn = turnKey(hookPayload, state);
-      updateState(sessionId, (latest) => {
-        latest.repos = latest.repos || {};
-        latest.repos[repo] = latest.repos[repo] || { prior: null };
-        latest.repos[repo].edited_turn = currentTurn;
-      });
+    if (repo && configuredCommands(repo) !== null && !(state.repos || {})[repo]) {
+      updateState(sessionId, (latest) => { latest.repos = { ...(latest.repos || {}), [repo]: latest.repos?.[repo] || { prior: null } }; });
     }
     return null;
   }
   const toolResponse = hookPayload.tool_response || {};
-  if (hookPayload.hook_event_name === 'PostToolUseFailure' || toolInput.run_in_background || toolResponse.interrupted) return null;
+  if (toolInput.run_in_background || toolResponse.interrupted) return null;
   const commandText = String(toolInput.command || '');
   const cwd = String(hookPayload.cwd || '');
   const knownRepos = new Set([repoRoot(cwd), ...Object.keys(state.repos || {})].filter(Boolean));
@@ -719,59 +722,31 @@ function record(hookPayload) {
   return null;
 }
 
+// Main session only. A configured repository whose tree differs from the turn's start, with a configured command
+// that has not succeeded at the current tree, blocks once per turn. Nothing else: no context, no second block.
 function stop(hookPayload) {
   const sessionId = String(hookPayload.session_id || '');
   const state = loadState(sessionId);
-  if (state.off) return null;
-  const agentId = hookPayload.agent_id;
   const currentTurn = turnKey(hookPayload, state);
-  const blockMark = agentId ? `agent-${agentId}` : currentTurn;
+  if (state.off || hookPayload.stop_hook_active || (state.blocked || []).includes(currentTurn)) return null;
   const missing = [];
-  const reminders = [];
-  const currentPrints = {};
   for (const [repo, entry] of Object.entries(state.repos || {})) {
     const commands = configuredCommands(repo);
-    if (commands === null) {
-      if (entry.edited_turn === currentTurn) reminders.push(repo);
-      continue;
-    }
-    currentPrints[repo] = fingerprint(repo);
-    const unchanged = entry.prior !== null && entry.prior !== undefined && currentPrints[repo] === entry.prior;
-    if (!currentPrints[repo] || unchanged) continue;
-    if (typeof commands === 'string') {
-      missing.push(`${repo}: ${commands}`);
-      continue;
-    }
-    for (const command of commands) {
-      if ((entry.runs || {})[command] !== currentPrints[repo]) missing.push(`${repo}: \`${command}\` has not succeeded since the tree last changed`);
-    }
-  }
-  const doneMarks = state.blocked || [];
-  const eventName = hookPayload.hook_event_name || 'Stop';
-  if (missing.length && !doneMarks.includes(`${blockMark}:noted`)) {
-    // One block per turn. When another Stop hook already continued the turn, or after our block: context, once.
-    const blocking = gateMode() === 'on' && !hookPayload.stop_hook_active && !doneMarks.includes(`${blockMark}:block`);
-    const newMark = `${blockMark}:${blocking ? 'block' : 'noted'}`;
-    updateState(sessionId, (latest) => { latest.blocked = [...(latest.blocked || []), newMark]; });
-    logDecision(sessionId, { decision: blocking ? 'block' : 'context', agent: agentId || '', missing });
-    const reason = `lastmile: files changed, and these .lastmile.json commands have not succeeded since:\n${missing.map((item) => `- ${item}`).join('\n')}\n`
-      + 'Run them and report what they printed, or say plainly which you did not run and why.';
-    if (blocking) return { decision: 'block', reason };
-    return { hookSpecificOutput: { hookEventName: eventName, additionalContext: reason } };
-  }
-  if (!agentId) { // the main turn closes: this tree is the next turn's starting point
-    updateState(sessionId, (latest) => {
-      for (const [repo, treePrint] of Object.entries(currentPrints)) {
-        if (treePrint && latest.repos && latest.repos[repo]) latest.repos[repo].prior = treePrint;
+    const currentPrint = commands === null ? null : fingerprint(repo);
+    if (!currentPrint || currentPrint === entry.prior) continue;
+    if (typeof commands === 'string') missing.push(`${repo}: ${commands}`);
+    else {
+      for (const command of commands) {
+        if ((entry.runs || {})[command] !== currentPrint) missing.push(`${repo}: \`${command}\` has not succeeded since the tree last changed`);
       }
-    });
+    }
   }
-  if (reminders.length && !doneMarks.includes(`remind-${blockMark}`)) {
-    updateState(sessionId, (latest) => { latest.blocked = [...(latest.blocked || []), `remind-${blockMark}`]; });
-    return { hookSpecificOutput: { hookEventName: eventName, additionalContext: `lastmile: files changed this turn in ${reminders.join(', ')}, `
-      + 'which has no .lastmile.json, so nothing checks that the tests or the artifact ran. Say what you ran, or that you did not.' } };
-  }
-  return null;
+  if (!missing.length) return null;
+  updateState(sessionId, (latest) => { latest.blocked = [...(latest.blocked || []), currentTurn].slice(-20); });
+  logDecision(sessionId, { decision: gateMode() === 'on' ? 'block' : 'remind', missing });
+  const reason = `lastmile: files changed, and these .lastmile.json commands have not succeeded since:\n${missing.map((item) => `- ${item}`).join('\n')}\n`
+    + 'Run them and report what they printed, or say plainly which you did not run and why.';
+  return gateMode() === 'on' ? { decision: 'block', reason } : { systemMessage: reason };
 }
 
 // ------------------------------------------------------------------ core, installer, user commands
@@ -790,8 +765,14 @@ function skillCore(skillFile = pathTools.join(PLUGIN_ROOT, 'skills', 'lastmile',
   return core.slice(0, CORE_CHARACTER_CAP) + `\n[lastmile: core cut at ${CORE_CHARACTER_CAP} characters; read the rest in ${skillFile}]`;
 }
 
-// The test command a repository's files point to, from a short table. Artifact commands are the user's to name.
 function detectTestCommands(repo) {
+  return detectTestSetup(repo).commands;
+}
+
+// The test command a repository's files point to, from a short table, with the file that showed it.
+// Artifact commands are the user's to name.
+function detectTestSetup(repo) {
+  const found = (command, evidence) => ({ commands: [command], evidence });
   const exists = (name) => fileSystem.existsSync(pathTools.join(repo, name));
   const read = (name) => {
     try {
@@ -800,17 +781,22 @@ function detectTestCommands(repo) {
       return '';
     }
   };
+  // `dotnet test` refuses a folder holding more than one solution, or no solution and more than one project.
   const rootFiles = safeList(repo);
-  if (rootFiles.some((name) => /\.(?:sln|slnx|csproj|fsproj)$/i.test(name))) return ['dotnet test'];
+  const solutions = rootFiles.filter((name) => /\.(?:sln|slnx)$/i.test(name));
+  const projects = rootFiles.filter((name) => /\.(?:csproj|fsproj)$/i.test(name));
+  if (solutions.length === 1) return found('dotnet test', solutions[0]);
+  if (!solutions.length && projects.length === 1) return found('dotnet test', projects[0]);
   try {
     const testScript = (JSON.parse(read('package.json') || '{}').scripts || {}).test;
-    if (testScript && !/no test specified/.test(testScript)) return ['npm test'];
+    if (testScript && !/no test specified/.test(testScript)) return found('npm test', 'the "test" script in package.json');
   } catch (error) { /* not JSON */ }
-  if (/^test\s*:/m.test(read('Makefile') + read('GNUmakefile'))) return ['make test'];
-  if (exists('go.mod')) return ['go test ./...'];
-  if (exists('Cargo.toml')) return ['cargo test'];
-  if (exists('pytest.ini') || /\[tool\.pytest/.test(read('pyproject.toml'))) return ['python -m pytest'];
-  return [];
+  if (/^test\s*:(?!=)/m.test(read('Makefile') + read('GNUmakefile'))) return found('make test', 'the test: rule in the Makefile'); // not `test := ...`
+  if (exists('go.mod')) return found('go test ./...', 'go.mod');
+  if (exists('Cargo.toml')) return found('cargo test', 'Cargo.toml');
+  if (exists('pytest.ini')) return found('python -m pytest', 'pytest.ini');
+  if (/\[tool\.pytest/.test(read('pyproject.toml'))) return found('python -m pytest', 'the [tool.pytest] table in pyproject.toml');
+  return { commands: [], evidence: '' };
 }
 
 // Why `lastmile init` would not write here, or '' when it would.
@@ -824,11 +810,12 @@ function initRefusal(repo) {
 }
 
 function session(hookPayload) {
+  if (loadState(String(hookPayload.session_id || '')).off) return null;
   const core = skillCore();
   const repo = repoRoot(String(hookPayload.cwd || ''));
-  const proposal = repo && !disabledHooks().has('init') && !initRefusal(repo)
+  const proposal = repo && !initRefusal(repo)
     ? `lastmile: ${repo} has no .lastmile.json, so nothing checks that tests ran before a turn ends. Type \`lastmile init\` to `
-      + `write one with test: ${JSON.stringify(detectTestCommands(repo))} and an empty artifact list for you to fill in.` : '';
+      + 'see the file it would write; nothing is written until you confirm.' : '';
   if (!core && !proposal) return null;
   const response = { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: [core, proposal].filter(Boolean).join('\n\n') } };
   if (proposal) response.systemMessage = proposal;
@@ -856,40 +843,65 @@ function statusReport(sessionId) {
   return lines.join('\n');
 }
 
-function initialise(hookPayload, sessionId) {
+// Step one, `lastmile init`: a preview of exactly what would be written and where, kept as the pending plan.
+function previewInit(hookPayload, sessionId) {
   const repo = repoRoot(String(hookPayload.cwd || ''));
   const refusal = initRefusal(repo);
+  if (refusal) return `lastmile init: nothing to write, because ${refusal}.`;
+  const setup = detectTestSetup(repo);
+  const plan = { repo, path: pathTools.join(repo, '.lastmile.json'), content: JSON.stringify({ test: setup.commands, artifact: [] }, null, 2) + '\n' };
+  updateState(sessionId, (latest) => { latest.pending_init = plan; });
+  return `lastmile init (preview; nothing is written yet)\nDetected: ${setup.evidence}, so test: ${JSON.stringify(setup.commands)}.\n`
+    + `It would create ${plan.path} containing:\n${plan.content}The artifact list is empty: what your users receive is yours to name.\n`
+    + 'To write exactly this, type: lastmile init confirm';
+}
+
+// Step two, `lastmile init confirm`: write the previewed plan, never over an existing file, then read it back.
+function confirmInit(hookPayload, sessionId) {
+  const repo = repoRoot(String(hookPayload.cwd || ''));
+  const plan = loadState(sessionId).pending_init;
+  if (!plan || plan.repo !== repo) return 'lastmile init: nothing to confirm here; type lastmile init first to see what it would write.';
+  const refusal = initRefusal(repo);
   if (refusal) return `lastmile init: nothing written, because ${refusal}.`;
-  const configFile = pathTools.join(repo, '.lastmile.json');
-  const testCommands = detectTestCommands(repo);
-  fileSystem.writeFileSync(configFile, JSON.stringify({ test: testCommands, artifact: [] }, null, 2) + '\n', { flag: 'wx' });
+  fileSystem.writeFileSync(plan.path, plan.content, { flag: 'wx' });
+  const written = fileSystem.readFileSync(plan.path, 'utf8');
   const treePrint = fingerprint(repo);
   updateState(sessionId, (latest) => {
-    latest.repos = latest.repos || {};
-    latest.repos[repo] = { ...(latest.repos[repo] || {}), prior: treePrint };
+    delete latest.pending_init;
+    latest.repos = { ...(latest.repos || {}), [repo]: { prior: treePrint, runs: {} } };
   });
-  return `lastmile init: wrote ${configFile} with test: ${JSON.stringify(testCommands)} and artifact: []. Add the command that `
-    + 'builds or runs what users receive to "artifact", and commit the file with your next change.';
+  return `lastmile init: wrote ${plan.path}:\n${written}Add the command that builds or runs what users receive to "artifact", `
+    + 'and commit the file with your next change.';
 }
 
 function prompt(hookPayload) {
   const sessionId = String(hookPayload.session_id || '');
-  const typed = /^\s*lastmile\s+(status|reset|off|split\s+ok|init)\s*[.!]?\s*$/i.exec(String(hookPayload.prompt || ''));
+  const typed = /^\s*lastmile\s+(status|reset|off|split\s+ok|init(?:\s+confirm)?)\s*[.!]?\s*$/i.exec(String(hookPayload.prompt || ''));
   if (!typed) {
+    // A new turn starts from the tree as it is now, so the user's own edits between turns never count.
+    // Each configured repository costs one fingerprint; one not refreshed within the budget is dropped, never
+    // counted as changed, and an edit in it registers it again.
     pruneOldSessions();
-    const repo = repoRoot(String(hookPayload.cwd || ''));
-    const unseen = Array.isArray(configuredCommands(repo)) && !(loadState(sessionId).repos || {})[repo];
-    const startingPrint = unseen ? fingerprint(repo) : null;
+    const refreshUntil = Date.now() + PROMPT_REFRESH_MILLISECONDS;
+    const candidates = new Set([...Object.keys(loadState(sessionId).repos || {}), repoRoot(String(hookPayload.cwd || ''))]);
+    const startingPrints = {};
+    for (const repo of candidates) {
+      if (!repo || configuredCommands(repo) === null || Date.now() >= refreshUntil) continue;
+      const treePrint = fingerprint(repo, refreshUntil - Date.now());
+      if (treePrint) startingPrints[repo] = treePrint;
+    }
     updateState(sessionId, (latest) => {
       latest.turn = (latest.turn || 0) + 1;
-      if (startingPrint) latest.repos = { ...(latest.repos || {}), [repo]: { prior: startingPrint } };
+      latest.repos = Object.fromEntries(Object.entries(startingPrints)
+        .map(([repo, treePrint]) => [repo, { prior: treePrint, runs: (latest.repos?.[repo] || {}).runs || {} }]));
     });
     return null;
   }
   const commandWord = typed[1].toLowerCase().split(/\s+/).join(' ');
   let message;
   if (commandWord === 'status') message = statusReport(sessionId);
-  else if (commandWord === 'init') message = initialise(hookPayload, sessionId);
+  else if (commandWord === 'init') message = previewInit(hookPayload, sessionId);
+  else if (commandWord === 'init confirm') message = confirmInit(hookPayload, sessionId);
   else if (commandWord === 'reset') {
     updateState(sessionId, (latest) => { for (const key of Object.keys(latest)) delete latest[key]; });
     message = "lastmile: this session's state is cleared and the hooks are on.";

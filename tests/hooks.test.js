@@ -241,6 +241,8 @@ test('both override paths, the subagent rule and its switch', () => {
   delete process.env.LASTMILE_GATE;
   lastmile.prompt({ session_id: 'quiet-off', prompt: 'lastmile off' });
   assert.equal(gateOn('git switch -c x', busy, 'Bash', { session_id: 'quiet-off' }), 'silent');
+  assert.equal(lastmile.session({ session_id: 'quiet-off', cwd: busy, source: 'startup' }), null, 'lastmile off silences session start too (N9)');
+  assert.equal(lastmile.subagent({ session_id: 'quiet-off' }), null);
 });
 
 test('failure modes: through before a creation is recognised, closed after', () => {
@@ -290,7 +292,7 @@ test('evidence check: blocks only a changed tree, once a turn, whatever the mess
     fileSystem.appendFileSync(target, 'more\n');
     lastmile.record({ session_id: sessionId, hook_event_name: 'PostToolUse', tool_name: 'Edit', cwd: work, tool_input: { file_path: target }, ...(agentId ? { agent_id: agentId } : {}) });
   };
-  const stopped = (extra = {}) => lastmile.stop({ session_id: sessionId, hook_event_name: extra.agent_id ? 'SubagentStop' : 'Stop', cwd: work, last_assistant_message: 'Done.', ...extra });
+  const stopped = (extra = {}) => lastmile.stop({ session_id: sessionId, hook_event_name: 'Stop', cwd: work, last_assistant_message: 'Done.', ...extra });
 
   userPrompt();
   assert.equal(outcome(stopped()), 'silent', 'a turn that changed nothing passes');
@@ -299,21 +301,23 @@ test('evidence check: blocks only a changed tree, once a turn, whatever the mess
   assert.equal(outcome(first), 'block');
   assert.match(first.reason, /`make test`/);
   assert.match(first.reason, /`make publish`/);
-  assert.equal(outcome(stopped()), 'context', 'after the block, context once');
-  assert.equal(outcome(stopped()), 'silent', 'then the turn may end');
+  assert.equal(stopped(), null, 'after the block, nothing more that turn (review 2, N1)');
+  assert.equal(stopped(), null);
   userPrompt();
   assert.equal(outcome(stopped()), 'silent', 'a later turn that changes nothing passes');
   userPrompt();
   edited();
-  assert.equal(outcome(stopped({ stop_hook_active: true })), 'context', 'another Stop hook already continued the turn');
+  assert.equal(stopped({ stop_hook_active: true }), null, 'another Stop hook already continued the turn: nothing (N1)');
   userPrompt();
+  fileSystem.appendFileSync(pathTools.join(work, 'user-edit.txt'), 'by the user between turns\n');
+  userPrompt();
+  assert.equal(stopped(), null, "the user's own edits between turns never count against the model (N3)");
   edited();
   for (const masked of ['make test || true', 'make test | tee log', 'make test; echo done', "bash -c 'make test'", 'make test --help', 'make test --version']) ran(masked);
-  ran('make test', { event: 'PostToolUseFailure' });
   ran('make test', { input: { run_in_background: true } });
   ran('make publish');
   const masked = stopped();
-  assert.equal(outcome(masked), 'block', 'masked, failed, background, help and version runs do not count');
+  assert.equal(outcome(masked), 'block', 'masked, background, help and version runs do not count');
   assert.match(masked.reason, /`make test`/);
   assert.doesNotMatch(masked.reason, /`make publish`/);
   userPrompt();
@@ -329,10 +333,15 @@ test('evidence check: blocks only a changed tree, once a turn, whatever the mess
   fileSystem.writeFileSync(pathTools.join(work, 'untracked.txt'), 'new\n');
   assert.equal(outcome(stopped()), 'block', 'an untracked, unignored file is a change');
   userPrompt();
+  edited();
+  ran('make test');
+  ran('make publish');
+  const later = new Date(Date.now() + 5000);
+  fileSystem.utimesSync(pathTools.join(work, 'untracked.txt'), later, later);
+  assert.equal(outcome(stopped()), 'silent', 'touching an untracked file without changing it is no change (N8)');
+  userPrompt();
   edited('worker');
-  assert.equal(outcome(stopped({ agent_id: 'worker' })), 'block', 'subagent blocked once');
-  assert.equal(outcome(stopped({ agent_id: 'worker' })), 'context', 'then context once');
-  assert.equal(outcome(stopped()), 'block', 'the main turn still sees the change');
+  assert.equal(outcome(stopped()), 'block', "a subagent's edit is seen by the main turn's Stop");
   fileSystem.writeFileSync(pathTools.join(work, '.lastmile.json'), '{not json');
   userPrompt();
   edited();
@@ -342,29 +351,53 @@ test('evidence check: blocks only a changed tree, once a turn, whatever the mess
   assert.equal(lastmile.runCommand(process.execPath, ['-e', 'process.stdout.write(process.env.GIT_OPTIONAL_LOCKS)']).output, '0');
 });
 
-test('no .lastmile.json: a reminder as context once a turn, never a block', () => {
+test('no .lastmile.json: Stop says nothing at all (N1)', () => {
   const plain = makeRepo('plain');
   lastmile.prompt({ session_id: 'plain', prompt: 'go', cwd: plain });
   fileSystem.writeFileSync(pathTools.join(plain, 'a.txt'), 'x');
   lastmile.record({ session_id: 'plain', hook_event_name: 'PostToolUse', tool_name: 'Write', cwd: plain, tool_input: { file_path: pathTools.join(plain, 'a.txt') } });
-  const stopPlain = () => outcome(lastmile.stop({ session_id: 'plain', hook_event_name: 'Stop', cwd: plain }));
-  assert.equal(stopPlain(), 'context');
-  assert.equal(stopPlain(), 'silent');
+  assert.equal(lastmile.stop({ session_id: 'plain', hook_event_name: 'Stop', cwd: plain }), null);
+  assert.deepEqual(lastmile.loadState('plain').repos, {}, 'an unconfigured repository is not even tracked');
 });
 
-test('installer: proposes at session start, writes only on lastmile init, never overwrites', () => {
+test('a configured repository missing from state is picked up again by the next edit', () => {
+  const work = makeRepo('dropped');
+  fileSystem.writeFileSync(pathTools.join(work, '.lastmile.json'), JSON.stringify({ test: ['make test'] }));
+  gitIn(work, 'add', '-A');
+  gitIn(work, 'commit', '-m', 'configure');
+  lastmile.prompt({ session_id: 'dropped', prompt: 'go', cwd: scratch }); // the prompt never saw this repository
+  assert.equal(lastmile.loadState('dropped').repos[work], undefined);
+  fileSystem.writeFileSync(pathTools.join(work, 'src.txt'), 'edit\n');
+  lastmile.record({ session_id: 'dropped', hook_event_name: 'PostToolUse', tool_name: 'Edit', cwd: scratch, tool_input: { file_path: pathTools.join(work, 'src.txt') } });
+  assert.equal(outcome(lastmile.stop({ session_id: 'dropped', hook_event_name: 'Stop', cwd: scratch })), 'block');
+});
+
+test('installer: proposes at session start, previews on lastmile init, writes only on lastmile init confirm', () => {
   const dotnet = makeRepo('dotnet');
   fileSystem.writeFileSync(pathTools.join(dotnet, 'Tool.sln'), '');
+  const configFile = pathTools.join(dotnet, '.lastmile.json');
   const started = lastmile.session({ cwd: dotnet, source: 'startup' });
   assert.match(started.systemMessage, /lastmile init/);
-  assert.ok(!fileSystem.existsSync(pathTools.join(dotnet, '.lastmile.json')), 'session start writes nothing');
-  const written = lastmile.prompt({ session_id: 'init', prompt: 'lastmile init', cwd: dotnet });
-  assert.equal(outcome(written), 'block');
-  assert.deepEqual(JSON.parse(fileSystem.readFileSync(pathTools.join(dotnet, '.lastmile.json'), 'utf8')), { test: ['dotnet test'], artifact: [] });
+  assert.ok(!fileSystem.existsSync(configFile), 'session start writes nothing');
+  assert.match(lastmile.prompt({ session_id: 'init', prompt: 'lastmile init confirm', cwd: dotnet }).reason, /type lastmile init first/);
+  const preview = lastmile.prompt({ session_id: 'init', prompt: 'lastmile init', cwd: dotnet });
+  assert.equal(outcome(preview), 'block');
+  assert.ok(preview.reason.includes(configFile) && preview.reason.includes('Tool.sln') && preview.reason.includes('"artifact": []'), 'the preview shows the path, the evidence and the content');
+  assert.match(preview.reason, /lastmile init confirm/);
+  assert.ok(!fileSystem.existsSync(configFile), 'the preview writes nothing');
+  const written = lastmile.prompt({ session_id: 'init', prompt: 'Lastmile init confirm.', cwd: dotnet });
+  assert.match(written.reason, /wrote/);
+  assert.deepEqual(JSON.parse(fileSystem.readFileSync(configFile, 'utf8')), { test: ['dotnet test'], artifact: [] });
   assert.match(gitIn(dotnet, 'status', '--porcelain'), /\?\? \.lastmile\.json/, 'left untracked for the user to commit');
-  fileSystem.writeFileSync(pathTools.join(dotnet, '.lastmile.json'), '{"test":["mine"]}');
+  assert.match(lastmile.prompt({ session_id: 'init', prompt: 'lastmile init confirm', cwd: dotnet }).reason, /nothing to confirm/, 'one preview, one write');
+  fileSystem.writeFileSync(configFile, '{"test":["mine"]}');
   assert.match(lastmile.prompt({ session_id: 'init', prompt: 'lastmile init', cwd: dotnet }).reason, /never overwritten/);
-  assert.equal(fileSystem.readFileSync(pathTools.join(dotnet, '.lastmile.json'), 'utf8'), '{"test":["mine"]}');
+  const other = makeRepo('confirm-race');
+  fileSystem.writeFileSync(pathTools.join(other, 'go.mod'), 'module x');
+  lastmile.prompt({ session_id: 'race', prompt: 'lastmile init', cwd: other });
+  fileSystem.writeFileSync(pathTools.join(other, '.lastmile.json'), '{"test":["theirs"]}');
+  assert.match(lastmile.prompt({ session_id: 'race', prompt: 'lastmile init confirm', cwd: other }).reason, /never overwritten/, 'a file made after the preview is kept');
+  assert.equal(fileSystem.readFileSync(configFile, 'utf8'), '{"test":["mine"]}');
   assert.equal(lastmile.session({ cwd: dotnet }).systemMessage, undefined, 'no proposal once the file exists');
   const ignored = makeRepo('ignored');
   fileSystem.writeFileSync(pathTools.join(ignored, 'Makefile'), 'test:\n\techo ok\n');
@@ -384,6 +417,8 @@ test('installer detection table', () => {
     [{ Makefile: 'build:\n\ttrue\ntest:\n\ttrue\n' }, ['make test']], [{ 'go.mod': 'module x' }, ['go test ./...']],
     [{ 'Cargo.toml': '[package]' }, ['cargo test']], [{ 'pyproject.toml': '[tool.pytest.ini_options]' }, ['python -m pytest']],
     [{ 'notes.txt': 'nothing' }, []],
+    [{ 'A.sln': '', 'B.sln': '' }, []], [{ 'A.csproj': '', 'B.csproj': '' }, []], // dotnet test refuses either (N10)
+    [{ Makefile: 'test := ./run\nbuild:\n\ttrue\n' }, []], // a variable, not a rule (N10)
   ];
   table.forEach(([files, expected], index) => {
     const folder = pathTools.join(scratch, `detect-${index}`);
