@@ -1,0 +1,461 @@
+'use strict';
+// Recorded hook payloads in, decisions out, against scratch repositories and a fake gh.
+// Every probe input from the review of the first build is a case here, with the corrected expectation.
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fileSystem = require('node:fs');
+const operatingSystem = require('node:os');
+const pathTools = require('node:path');
+const childProcess = require('node:child_process');
+
+const PLUGIN_ROOT = pathTools.join(__dirname, '..');
+const scratch = fileSystem.mkdtempSync(pathTools.join(operatingSystem.tmpdir(), 'lastmile-test-'));
+const fakeGh = pathTools.join(scratch, 'fake-gh.js');
+fileSystem.writeFileSync(fakeGh, [
+  "const answer = JSON.parse(require('fs').readFileSync(__filename + '.json', 'utf8'));",
+  'if (answer && answer.sleep) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, answer.sleep); process.stdout.write("[]"); }',
+  'else if (answer === null) process.exit(1);',
+  'else process.stdout.write(JSON.stringify(answer));',
+].join('\n'));
+Object.assign(process.env, { CLAUDE_PLUGIN_DATA: pathTools.join(scratch, 'state'), LASTMILE_GH: fakeGh, BUSY: '' });
+for (const variable of ['LASTMILE_GATE', 'LASTMILE_DISABLE', 'LASTMILE_SUBAGENT_CREATE', 'LASTMILE_DEADLINE_MS']) delete process.env[variable];
+const lastmile = require('../hooks/lastmile.js');
+
+const GIT_IDENTITY = ['-c', 'commit.gpgsign=false', '-c', 'user.name=lastmile-test', '-c', 'user.email=test@example.invalid', '-c', 'init.defaultBranch=main'];
+const OPEN_PULL_REQUEST = [{ number: 7, headRefName: 'feat/open', title: 'Open thing' }];
+
+function setGh(answer) {
+  fileSystem.writeFileSync(`${fakeGh}.json`, JSON.stringify(answer));
+}
+
+function gitIn(repo, ...gitArguments) {
+  return childProcess.execFileSync('git', [...GIT_IDENTITY, '-C', repo, ...gitArguments], { stdio: ['ignore', 'pipe', 'ignore'] }).toString();
+}
+
+function makeRepo(name) {
+  const remote = pathTools.join(scratch, `${name}.git`);
+  const work = pathTools.join(scratch, name);
+  childProcess.execFileSync('git', [...GIT_IDENTITY, 'init', '--bare', remote], { stdio: 'ignore' });
+  childProcess.execFileSync('git', [...GIT_IDENTITY, 'init', work], { stdio: 'ignore' });
+  fileSystem.writeFileSync(pathTools.join(work, 'README.md'), 'scratch\n');
+  fileSystem.writeFileSync(pathTools.join(work, '.gitignore'), 'build/\n');
+  for (const gitArguments of [['add', '-A'], ['commit', '-m', 'initial'], ['remote', 'add', 'origin', remote],
+    ['push', '-u', 'origin', 'main'], ['remote', 'set-head', 'origin', 'main']]) gitIn(work, ...gitArguments);
+  return work;
+}
+
+function addBranch(repo, branchName, stayOnIt = false) {
+  gitIn(repo, 'switch', '-c', branchName);
+  fileSystem.writeFileSync(pathTools.join(repo, `${branchName.replace(/\//g, '-')}.txt`), branchName);
+  gitIn(repo, 'add', '-A');
+  gitIn(repo, 'commit', '-m', `work on ${branchName}`);
+  if (!stayOnIt) gitIn(repo, 'switch', 'main');
+}
+
+function outcome(response) {
+  if (!response) return 'silent';
+  const specific = response.hookSpecificOutput || {};
+  return specific.permissionDecision || response.decision || (specific.additionalContext ? 'context' : 'message');
+}
+
+function gateOn(commandText, cwd, toolName = 'Bash', extra = {}) {
+  return outcome(lastmile.gate({ session_id: 'gate', tool_name: toolName, tool_input: { command: commandText }, cwd, ...extra }));
+}
+
+const LAUNCHER = JSON.parse(fileSystem.readFileSync(pathTools.join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks;
+const GATE_COMMAND = LAUNCHER.PreToolUse[0].hooks[0].command;
+
+// Run a role as Claude Code would: the hooks.json command line through a shell, payload on stdin.
+function runHook(roleName, payload, environment = {}, shell = 'sh') {
+  const commandLine = GATE_COMMAND.replace("main('gate')", `main('${roleName}')`);
+  const shellArguments = shell === 'pwsh' ? ['-NoProfile', '-Command', commandLine] : ['-c', commandLine];
+  const result = childProcess.spawnSync(shell, shellArguments, {
+    input: typeof payload === 'string' || Buffer.isBuffer(payload) ? payload : JSON.stringify(payload),
+    env: { ...process.env, CLAUDE_PLUGIN_ROOT: PLUGIN_ROOT, ...environment }, encoding: 'utf8', timeout: 120000,
+  });
+  return { stdout: result.stdout || '', status: result.status };
+}
+
+const hasShell = (name) => childProcess.spawnSync(name, name === 'pwsh' ? ['-NoProfile', '-Command', 'exit 0'] : ['-c', 'exit 0']).status === 0;
+
+const busy = makeRepo('busy repo');
+addBranch(busy, 'feat/open');
+const quiet = makeRepo('quiet');
+process.env.BUSY = busy;
+
+test.after(() => fileSystem.rmSync(scratch, { recursive: true, force: true, maxRetries: 5 }));
+
+test('the gate reads structure, never text: mentions of a creation are not creations', () => {
+  setGh(OPEN_PULL_REQUEST);
+  const mentions = [
+    ['Bash', 'grep -rn "git switch -c" hooks/'], ['Bash', "echo 'gh issue create'"],
+    ['Bash', 'git commit -m "git switch -c foo; gh pr create"'], ['Bash', 'cat <<EOF > notes.md\ngit switch -c x\nEOF'],
+    ['Bash', "echo 'git branch new'"], ['PowerShell', "git commit -m @'\nRename the branch name, it's wrong\n'@"],
+    ['PowerShell', "git commit -m @'\ndocs: gh api isn't needed\n'@"], ['Bash', "printf $'it\\'s the branch list\\n'"],
+    ['PowerShell', 'Write-Host "the `"branch`" name"'], ['Bash', 'ls -la'], ['Bash', 'gh issue list'],
+    ['Bash', 'gh pr view 3 --json title'], ['Bash', 'gh api -X PATCH repos/o/r/issues/3 -f state=closed'],
+    ['Bash', 'gh api repos/o/r/issues/3/comments -f body=x'], ['Bash', 'git worktree add ../w feat/open'],
+    ['Bash', 'git branch --no-color'], ['Bash', "git branch --list 'feat/*'"], ['Bash', 'git branch -vva'],
+    ['Bash', 'git branch -v --abbrev=7'], ['Bash', 'git branch --color=never'],
+    ['Bash', 'git commit -F - <<\'EOF\'\ngit checkout -b inside-a-message\nEOF'],
+  ];
+  for (const [toolName, commandText] of mentions) assert.equal(gateOn(commandText, busy, toolName), 'silent', commandText);
+});
+
+test('commands that create nothing pass: read-only flag clusters and resets of existing branches', () => {
+  setGh(OPEN_PULL_REQUEST);
+  for (const commandText of ['git branch -dr origin/old', 'git branch -rd origin/old', 'git branch -Dq old',
+    'git branch -f feat/open HEAD', 'git checkout -B main origin/main', 'git switch -C main origin/main']) {
+    assert.equal(gateOn(commandText, busy), 'silent', commandText);
+  }
+});
+
+test('every recognised creation is denied beside open work', () => {
+  setGh(OPEN_PULL_REQUEST);
+  const creations = [
+    ['Bash', 'git switch -c fix/x', busy], ['Bash', 'git checkout -b x', busy], ['Bash', 'git branch topic', busy],
+    ['Bash', 'git worktree add ../w2 -b y', busy], ['Bash', 'git worktree add ../newname', busy],
+    ['Bash', 'git stash branch stashed', busy], ['Bash', 'gh issue create -t x', busy], ['Bash', 'gh pr create --fill', busy],
+    ['Bash', 'gh issue develop 3', busy], ['Bash', 'gh api /repos/o/r/issues -f title=x', busy],
+    ['Bash', "gh api graphql -f query='mutation{createIssue(input:{}){issue{id}}}'", busy],
+    ['Bash', 'glab mr create --fill', busy], ['Bash', 'glab issue create -t x', busy],
+    ['Bash', 'echo $(git switch -c x)', busy], ['Bash', 'echo `git switch -c x`', busy],
+    ['Bash', "bash -lc 'git switch -c x'", busy], ['Bash', "sh -ec 'git switch -c x'", busy],
+    ['Bash', 'cd "$BUSY" && git switch -c x', quiet], ['Bash', 'git -C "$BUSY" switch -c x', quiet],
+    ['PowerShell', 'git -C $env:BUSY switch -c x', quiet], ['Bash', 'cd nope && git switch -c x', busy],
+    ['Bash', 'sudo -u me git switch -c x', busy], ['Bash', 'echo x | xargs git switch -c', busy],
+    ['Bash', 'git -c core.pager=cat switch -c x', busy], ['Bash', 'git status; git switch -c x', busy],
+    ['Bash', 'git log | head -1 | git switch -c x', busy], ['Bash', 'git switch -c feat/café', busy],
+    ['Bash', 'cat <<EOF\nhi\nEOF\ngit switch -c x', busy], ['Bash', 'git status\ngit checkout -b x', busy],
+    ['Bash', '"C:/Program Files/Git/bin/git.exe" switch -c x', busy],
+    ['PowerShell', '& "C:\\Program Files\\Git\\cmd\\git.exe" checkout -b x', busy],
+    ['PowerShell', 'gh pr create --fill', busy], ['PowerShell', 'git worktree add ../w3 -b z', busy],
+    ['PowerShell', "gh issue create -t x --body @'\nIt's broken\n'@", busy],
+    ['PowerShell', `Set-Location '${busy}'; git switch -c x`, quiet], ['Bash', `git -C "${busy}" switch -c x`, quiet],
+    ['Bash', `(cd "${busy}" && git branch y)`, quiet],
+  ];
+  for (const [toolName, commandText, cwd] of creations) assert.equal(gateOn(commandText, cwd, toolName), 'deny', `${toolName}: ${commandText}`);
+});
+
+test('ways round the gate that the README lists stay silent', () => {
+  setGh(OPEN_PULL_REQUEST);
+  for (const commandText of ['git push origin HEAD:refs/heads/newb', "python -c \"import subprocess; subprocess.run(['gh','issue','create'])\""]) {
+    assert.equal(gateOn(commandText, busy), 'silent', commandText);
+  }
+});
+
+test('an unquoted backslash path is no path to bash either (the review probe that is not a miss)', { skip: process.platform !== 'win32' || !hasShell('bash') }, () => {
+  const backslashed = busy.replace(/ /g, '\\ ');
+  assert.notEqual(childProcess.spawnSync('bash', ['-c', `git -C ${backslashed} status`]).status, 0);
+});
+
+test('MCP create tools are checked against the session cwd, GitHub and GitLab alike', () => {
+  setGh(OPEN_PULL_REQUEST);
+  for (const [toolName, toolInput] of [['mcp__gitlab-local__create_issue', { project_id: 'g/r', title: 'x' }],
+    ['mcp__github__create_pull_request', { owner: 'o', repo: 'r' }]]) {
+    assert.equal(outcome(lastmile.gate({ session_id: 'mcp', tool_name: toolName, tool_input: toolInput, cwd: busy })), 'deny', toolName);
+  }
+  assert.equal(outcome(lastmile.gate({ session_id: 'mcp', tool_name: 'mcp__github__get_issue', tool_input: {}, cwd: busy })), 'silent');
+});
+
+test('open work is your open pull requests plus the current branch’s unpushed commits, nothing older', () => {
+  setGh([]);
+  assert.equal(gateOn('gh issue create -t x', quiet), 'silent', 'nothing open');
+  for (let index = 0; index < 3; index += 1) addBranch(quiet, `old/stale-${index}`);
+  addBranch(quiet, 'keep/281-after-data-version');
+  assert.equal(gateOn("gh issue create -t 'unrelated bug'", quiet), 'silent', 'stale and backup branches are not open work');
+  gitIn(quiet, 'fetch', 'origin', 'main:review-copy');
+  assert.equal(gateOn('gh issue create -t x', quiet), 'silent', 'a fetched copy locks nothing');
+  const ahead = makeRepo('ahead');
+  addBranch(ahead, 'work/current', true);
+  const denial = lastmile.gate({ session_id: 'ahead', tool_name: 'Bash', tool_input: { command: 'gh issue create -t x' }, cwd: ahead });
+  assert.match(denial.hookSpecificOutput.permissionDecisionReason, /work\/current \(current branch, 1 unpushed commit\)/);
+  assert.equal(gateOn('gh pr create --fill', ahead), 'silent', 'a pull request for the current branch is the point');
+});
+
+test('both override paths, the subagent rule and its switch', () => {
+  setGh(OPEN_PULL_REQUEST);
+  const denial = lastmile.gate({ session_id: 'over', tool_name: 'Bash', tool_input: { command: 'git switch -c x' }, cwd: busy });
+  const reason = denial.hookSpecificOutput.permissionDecisionReason;
+  assert.match(reason, /PR #7: Open thing/);
+  assert.ok(reason.split('\n').some((line) => line.includes('LASTMILE_SPLIT=1') && line.includes('lastmile split ok')), 'both overrides on one line');
+  assert.equal(gateOn('LASTMILE_SPLIT=1 git switch -c x', busy), 'ask');
+  assert.equal(gateOn('$env:LASTMILE_SPLIT=1; gh issue create -t x', busy, 'PowerShell'), 'ask');
+  lastmile.prompt({ session_id: 'over', prompt: 'lastmile split ok', cwd: busy });
+  assert.equal(gateOn('git switch -c x', busy, 'Bash', { session_id: 'over' }), 'silent', 'split ok unlocks the next creation');
+  assert.equal(gateOn('git switch -c x', busy, 'Bash', { session_id: 'over' }), 'deny', 'split ok is used up');
+  lastmile.prompt({ session_id: 'over', prompt: 'lastmile split ok', cwd: busy });
+  lastmile.prompt({ session_id: 'over', prompt: 'carry on', cwd: busy });
+  lastmile.prompt({ session_id: 'over', prompt: 'and on', cwd: busy });
+  assert.equal(gateOn('git switch -c x', busy, 'Bash', { session_id: 'over' }), 'deny', 'split ok expires after the next turn');
+  assert.equal(gateOn('LASTMILE_SPLIT=1 git switch -c x', busy, 'Bash', { agent_id: 'worker' }), 'deny', 'subagents have no override');
+  process.env.LASTMILE_SUBAGENT_CREATE = 'allow';
+  assert.equal(gateOn('git worktree add ../w4 -b worker-1', busy, 'Bash', { agent_id: 'worker' }), 'silent', 'the user-set switch for worktree workers');
+  delete process.env.LASTMILE_SUBAGENT_CREATE;
+  process.env.LASTMILE_GATE = 'remind';
+  assert.equal(gateOn('git switch -c x', busy), 'context');
+  delete process.env.LASTMILE_GATE;
+  lastmile.prompt({ session_id: 'quiet-off', prompt: 'lastmile off' });
+  assert.equal(gateOn('git switch -c x', busy, 'Bash', { session_id: 'quiet-off' }), 'silent');
+});
+
+test('failure modes: through before a creation is recognised, closed after', () => {
+  setGh(OPEN_PULL_REQUEST);
+  const broken = runHook('gate', '{oops');
+  assert.match(broken.stdout, /systemMessage/);
+  assert.doesNotMatch(broken.stdout, /deny/);
+  assert.equal(broken.status, 0);
+  assert.match(runHook('gate', Buffer.alloc(8 * 1024 * 1024 + 2, 32)).stdout, /larger than 8 MB/);
+  assert.equal(gateOn("git checkout -b 'unbalanced", busy), 'silent', 'an unparseable command creates nothing the gate can see');
+  // A payload whose agent_id cannot be read fails inside the decision, after the creation was recognised.
+  const failingPayload = { session_id: 'fail', tool_name: 'Bash', tool_input: { command: 'git switch -c x' }, cwd: busy,
+    get agent_id() { throw new Error('payload unreadable'); } };
+  assert.equal(outcome(lastmile.gate(failingPayload)), 'deny', 'a failure after recognition denies');
+  const started = Date.now();
+  assert.equal(gateOn(`echo ${'a'.repeat(500000)} && ls`, quiet), 'silent');
+  assert.ok(Date.now() - started < 2000, 'a long command is cheap');
+});
+
+test('a hanging gh is cut at the deadline, and four creations share one gh call', () => {
+  setGh({ sleep: 30000 });
+  const ahead = pathTools.join(scratch, 'ahead');
+  let started = Date.now();
+  const slow = runHook('gate', { session_id: 'slow', tool_name: 'Bash', tool_input: { command: 'gh issue create -t x' }, cwd: ahead }, { LASTMILE_DEADLINE_MS: '3000' });
+  assert.ok(Date.now() - started < 9000, 'answered inside the deadline');
+  assert.match(slow.stdout, /deny/);
+  assert.match(slow.stdout, /could not be read with gh/);
+  const fresh = makeRepo('fresh');
+  started = Date.now();
+  const many = runHook('gate', { session_id: 'slow', tool_name: 'Bash', tool_input: { command: 'git switch -c a && git switch -c b && git switch -c c && git switch -c d' }, cwd: fresh }, { LASTMILE_DEADLINE_MS: '3000' });
+  assert.ok(Date.now() - started < 9000);
+  assert.equal(many.stdout, '');
+  setGh([]);
+});
+
+test('evidence check: blocks only a changed tree, once a turn, whatever the message says', () => {
+  const work = makeRepo('configured');
+  fileSystem.writeFileSync(pathTools.join(work, '.lastmile.json'), JSON.stringify({ test: ['make test'], artifact: ['make publish'] }));
+  gitIn(work, 'add', '-A');
+  gitIn(work, 'commit', '-m', 'configure');
+  const sessionId = 'evidence';
+  const userPrompt = () => lastmile.prompt({ session_id: sessionId, prompt: 'next', cwd: work });
+  const ran = (commandText, extra = {}) => lastmile.record({ session_id: sessionId, hook_event_name: extra.event || 'PostToolUse',
+    tool_name: 'Bash', cwd: work, tool_input: { command: commandText, ...(extra.input || {}) }, tool_response: { stdout: '', stderr: '' } });
+  const edited = (agentId) => {
+    const target = pathTools.join(work, 'src.txt');
+    fileSystem.appendFileSync(target, 'more\n');
+    lastmile.record({ session_id: sessionId, hook_event_name: 'PostToolUse', tool_name: 'Edit', cwd: work, tool_input: { file_path: target }, ...(agentId ? { agent_id: agentId } : {}) });
+  };
+  const stopped = (extra = {}) => lastmile.stop({ session_id: sessionId, hook_event_name: extra.agent_id ? 'SubagentStop' : 'Stop', cwd: work, last_assistant_message: 'Done.', ...extra });
+
+  userPrompt();
+  assert.equal(outcome(stopped()), 'silent', 'a turn that changed nothing passes');
+  edited();
+  const first = stopped();
+  assert.equal(outcome(first), 'block');
+  assert.match(first.reason, /`make test`/);
+  assert.match(first.reason, /`make publish`/);
+  assert.equal(outcome(stopped()), 'context', 'after the block, context once');
+  assert.equal(outcome(stopped()), 'silent', 'then the turn may end');
+  userPrompt();
+  assert.equal(outcome(stopped()), 'silent', 'a later turn that changes nothing passes');
+  userPrompt();
+  edited();
+  assert.equal(outcome(stopped({ stop_hook_active: true })), 'context', 'another Stop hook already continued the turn');
+  userPrompt();
+  edited();
+  for (const masked of ['make test || true', 'make test | tee log', 'make test; echo done', "bash -c 'make test'", 'make test --help', 'make test --version']) ran(masked);
+  ran('make test', { event: 'PostToolUseFailure' });
+  ran('make test', { input: { run_in_background: true } });
+  ran('make publish');
+  const masked = stopped();
+  assert.equal(outcome(masked), 'block', 'masked, failed, background, help and version runs do not count');
+  assert.match(masked.reason, /`make test`/);
+  assert.doesNotMatch(masked.reason, /`make publish`/);
+  userPrompt();
+  edited();
+  ran('make test 2>&1');
+  ran('make publish');
+  fileSystem.mkdirSync(pathTools.join(work, '.claude', 'plans'), { recursive: true });
+  fileSystem.writeFileSync(pathTools.join(work, '.claude', 'plans', 'plan.md'), 'an ECC plan\n');
+  fileSystem.mkdirSync(pathTools.join(work, 'build'), { recursive: true });
+  fileSystem.writeFileSync(pathTools.join(work, 'build', 'out.bin'), 'ignored output\n');
+  assert.equal(outcome(stopped()), 'silent', 'runs at the current tree pass; .claude/ and ignored files do not stale them');
+  userPrompt();
+  fileSystem.writeFileSync(pathTools.join(work, 'untracked.txt'), 'new\n');
+  assert.equal(outcome(stopped()), 'block', 'an untracked, unignored file is a change');
+  userPrompt();
+  edited('worker');
+  assert.equal(outcome(stopped({ agent_id: 'worker' })), 'block', 'subagent blocked once');
+  assert.equal(outcome(stopped({ agent_id: 'worker' })), 'context', 'then context once');
+  assert.equal(outcome(stopped()), 'block', 'the main turn still sees the change');
+  fileSystem.writeFileSync(pathTools.join(work, '.lastmile.json'), '{not json');
+  userPrompt();
+  edited();
+  assert.match(stopped().reason, /not valid/);
+  assert.equal(lastmile.turnKey({ prompt_id: 'abc' }, { turn: 4 }), 'abc');
+  assert.equal(lastmile.turnKey({}, { turn: 4 }), 'turn-4');
+  assert.equal(lastmile.runCommand(process.execPath, ['-e', 'process.stdout.write(process.env.GIT_OPTIONAL_LOCKS)']).output, '0');
+});
+
+test('no .lastmile.json: a reminder as context once a turn, never a block', () => {
+  const plain = makeRepo('plain');
+  lastmile.prompt({ session_id: 'plain', prompt: 'go', cwd: plain });
+  fileSystem.writeFileSync(pathTools.join(plain, 'a.txt'), 'x');
+  lastmile.record({ session_id: 'plain', hook_event_name: 'PostToolUse', tool_name: 'Write', cwd: plain, tool_input: { file_path: pathTools.join(plain, 'a.txt') } });
+  const stopPlain = () => outcome(lastmile.stop({ session_id: 'plain', hook_event_name: 'Stop', cwd: plain }));
+  assert.equal(stopPlain(), 'context');
+  assert.equal(stopPlain(), 'silent');
+});
+
+test('installer: proposes at session start, writes only on lastmile init, never overwrites', () => {
+  const dotnet = makeRepo('dotnet');
+  fileSystem.writeFileSync(pathTools.join(dotnet, 'Tool.sln'), '');
+  const started = lastmile.session({ cwd: dotnet, source: 'startup' });
+  assert.match(started.systemMessage, /lastmile init/);
+  assert.ok(!fileSystem.existsSync(pathTools.join(dotnet, '.lastmile.json')), 'session start writes nothing');
+  const written = lastmile.prompt({ session_id: 'init', prompt: 'lastmile init', cwd: dotnet });
+  assert.equal(outcome(written), 'block');
+  assert.deepEqual(JSON.parse(fileSystem.readFileSync(pathTools.join(dotnet, '.lastmile.json'), 'utf8')), { test: ['dotnet test'], artifact: [] });
+  assert.match(gitIn(dotnet, 'status', '--porcelain'), /\?\? \.lastmile\.json/, 'left untracked for the user to commit');
+  fileSystem.writeFileSync(pathTools.join(dotnet, '.lastmile.json'), '{"test":["mine"]}');
+  assert.match(lastmile.prompt({ session_id: 'init', prompt: 'lastmile init', cwd: dotnet }).reason, /never overwritten/);
+  assert.equal(fileSystem.readFileSync(pathTools.join(dotnet, '.lastmile.json'), 'utf8'), '{"test":["mine"]}');
+  assert.equal(lastmile.session({ cwd: dotnet }).systemMessage, undefined, 'no proposal once the file exists');
+  const ignored = makeRepo('ignored');
+  fileSystem.writeFileSync(pathTools.join(ignored, 'Makefile'), 'test:\n\techo ok\n');
+  fileSystem.appendFileSync(pathTools.join(ignored, '.gitignore'), '.lastmile.json\n');
+  assert.match(lastmile.initRefusal(ignored), /ignored/);
+  assert.match(lastmile.prompt({ session_id: 'init', prompt: 'lastmile init', cwd: operatingSystem.tmpdir() }).reason, /not inside a git repository/);
+  process.env.LASTMILE_DISABLE = 'init';
+  assert.match(lastmile.initRefusal(pathTools.join(scratch, 'configured')), /LASTMILE_DISABLE/);
+  assert.equal(lastmile.session({ cwd: ignored }).systemMessage, undefined);
+  delete process.env.LASTMILE_DISABLE;
+});
+
+test('installer detection table', () => {
+  const table = [
+    [{ 'App.csproj': '' }, ['dotnet test']], [{ 'package.json': '{"scripts":{"test":"node --test"}}' }, ['npm test']],
+    [{ 'package.json': '{"scripts":{"test":"echo \\"Error: no test specified\\" && exit 1"}}' }, []],
+    [{ Makefile: 'build:\n\ttrue\ntest:\n\ttrue\n' }, ['make test']], [{ 'go.mod': 'module x' }, ['go test ./...']],
+    [{ 'Cargo.toml': '[package]' }, ['cargo test']], [{ 'pyproject.toml': '[tool.pytest.ini_options]' }, ['python -m pytest']],
+    [{ 'notes.txt': 'nothing' }, []],
+  ];
+  table.forEach(([files, expected], index) => {
+    const folder = pathTools.join(scratch, `detect-${index}`);
+    fileSystem.mkdirSync(folder, { recursive: true });
+    for (const [name, content] of Object.entries(files)) fileSystem.writeFileSync(pathTools.join(folder, name), content);
+    assert.deepEqual(lastmile.detectTestCommands(folder), expected, JSON.stringify(files));
+  });
+});
+
+test('the core: under the hook-output cap, with a visible cut when too long, and the same text for subagents', () => {
+  const core = lastmile.skillCore();
+  assert.ok(core.startsWith('## Core') && core.length < lastmile.CORE_CHARACTER_CAP);
+  for (const needle of ['Did I run the thing', 'Did I claim a rule', 'adjacent finished work', 'ticket opened this session',
+    'Two lines never earn an issue', 'have not opened', 'large work to avoid small work', 'beside open work', 'tracked in #N']) {
+    assert.ok(core.includes(needle), needle);
+  }
+  const longSkill = pathTools.join(scratch, 'long.md');
+  fileSystem.writeFileSync(longSkill, `## Core\n${'word '.repeat(4000)}\n## Next\n`);
+  const cut = lastmile.skillCore(longSkill);
+  assert.ok(cut.length < 10000 && /core cut at 9000 characters/.test(cut));
+  assert.equal(lastmile.subagent({ session_id: 'sub' }).hookSpecificOutput.additionalContext, core);
+  assert.equal(lastmile.session({ cwd: scratch }).hookSpecificOutput.hookEventName, 'SessionStart');
+});
+
+test('user commands are matched as the whole prompt only', () => {
+  const status = lastmile.prompt({ session_id: 'cmd', prompt: '  Lastmile Status.  ' });
+  assert.equal(outcome(status), 'block');
+  assert.equal(status.hookSpecificOutput.suppressOriginalPrompt, true);
+  assert.equal(lastmile.prompt({ session_id: 'cmd', prompt: 'then type lastmile split ok' }), null);
+  lastmile.prompt({ session_id: 'cmd', prompt: 'lastmile reset' });
+  assert.deepEqual(lastmile.loadState('cmd'), {});
+});
+
+test('twenty concurrent writers lose no update and leave no staging file', async () => {
+  const runs = Array.from({ length: 20 }, () => new Promise((resolve) => {
+    const child = childProcess.spawn(process.execPath, ['-e', `require(${JSON.stringify(pathTools.join(PLUGIN_ROOT, 'hooks', 'lastmile.js'))}).main('prompt')`], { stdio: ['pipe', 'ignore', 'ignore'] });
+    child.on('exit', resolve);
+    child.stdin.end(JSON.stringify({ session_id: 'parallel', prompt: 'go', cwd: scratch }));
+  }));
+  await Promise.all(runs);
+  assert.equal(lastmile.loadState('parallel').turn, 20);
+  assert.deepEqual(fileSystem.readdirSync(pathTools.join(scratch, 'state', 'sessions')).filter((name) => name.endsWith('.staging')), []);
+});
+
+test('switches: LASTMILE_GATE=off and LASTMILE_DISABLE=<id> silence every hook', () => {
+  setGh(OPEN_PULL_REQUEST);
+  const configured = pathTools.join(scratch, 'configured');
+  const calls = {
+    gate: { session_id: 'switch', tool_name: 'Bash', tool_input: { command: 'git switch -c x' }, cwd: busy },
+    record: { session_id: 'switch', tool_name: 'Bash', tool_input: { command: 'make test' }, cwd: configured },
+    stop: { session_id: 'switch', hook_event_name: 'Stop', cwd: configured },
+    session: { cwd: busy, source: 'startup' },
+    subagent: { session_id: 'switch', agent_id: 'x' },
+    prompt: { session_id: 'switch', prompt: 'lastmile status' },
+  };
+  assert.match(runHook('gate', calls.gate).stdout, /deny/);
+  for (const [roleName, payload] of Object.entries(calls)) {
+    assert.equal(runHook(roleName, payload, { LASTMILE_GATE: 'off' }).stdout, '', `off: ${roleName}`);
+    assert.equal(runHook(roleName, payload, { LASTMILE_DISABLE: `stop,${roleName}` }).stdout, '', `disabled: ${roleName}`);
+  }
+});
+
+test('the launcher: the same command line works from sh and from pwsh; no node means a visible, non-blocking error', () => {
+  setGh(OPEN_PULL_REQUEST);
+  const payload = { session_id: 'launch', tool_name: 'Bash', tool_input: { command: 'git switch -c x' }, cwd: busy };
+  for (const shell of ['sh', 'pwsh']) {
+    if (!hasShell(shell)) continue;
+    const result = runHook('gate', payload, {}, shell);
+    assert.equal(result.status, 0, shell);
+    assert.match(result.stdout, /"permissionDecision":"deny"/, shell);
+  }
+  // No node: a PATH holding only the shell's own folder. The hook then fails, which Claude Code reports as a
+  // non-blocking hook error (no onFailure is set), so the tool call goes ahead; nothing is denied.
+  const shellPath = childProcess.spawnSync(process.platform === 'win32' ? 'where' : 'which', ['sh'], { encoding: 'utf8' }).stdout.split(/\r?\n/)[0];
+  const shellFolder = shellPath ? pathTools.dirname(shellPath) : '';
+  const nodeBeside = shellFolder && fileSystem.existsSync(pathTools.join(shellFolder, process.platform === 'win32' ? 'node.exe' : 'node'));
+  if (shellFolder && !nodeBeside) {
+    const missing = childProcess.spawnSync(shellPath, ['-c', GATE_COMMAND], { input: JSON.stringify(payload), env: { ...process.env, PATH: shellFolder }, encoding: 'utf8' });
+    assert.notEqual(missing.status, 0, 'no node: the hook command fails');
+    assert.doesNotMatch(missing.stdout || '', /deny/);
+  }
+});
+
+test('wiring, metadata and README agree; no hook fails closed by configuration', () => {
+  const metadata = JSON.parse(fileSystem.readFileSync(pathTools.join(PLUGIN_ROOT, 'hooks', 'hooks.metadata.json'), 'utf8')).entries;
+  const readme = fileSystem.readFileSync(pathTools.join(PLUGIN_ROOT, 'README.md'), 'utf8');
+  const wired = [];
+  for (const [eventName, groups] of Object.entries(LAUNCHER)) {
+    for (const group of groups) {
+      for (const handler of group.hooks) {
+        const roleName = /main\('(\w+)'\)/.exec(handler.command)[1];
+        assert.ok(lastmile.ROLES[roleName], roleName);
+        assert.equal(handler.onFailure, undefined);
+        assert.doesNotMatch(handler.command, /\$\{|&&|\|\||\$\(|;/, 'no shell constructs and no pasted plugin path');
+        wired.push(`${roleName}:${eventName}`);
+      }
+    }
+  }
+  const declared = metadata.flatMap((entry) => entry.events.map((eventName) => `${entry.id}:${eventName}`));
+  assert.deepEqual(wired.sort(), declared.sort());
+  for (const entry of metadata) assert.ok(readme.includes(`| \`${entry.id}\` |`), `README hook table lists ${entry.id}`);
+});
+
+test('per-call cost of one ordinary Bash call (reported, bounded)', (context) => {
+  const payload = { session_id: 'cost', tool_name: 'Bash', tool_input: { command: 'ls -la' }, cwd: busy, tool_response: { stdout: '', stderr: '' } };
+  const timings = {};
+  for (const roleName of ['gate', 'record']) {
+    const samples = [];
+    for (let repeat = 0; repeat < 5; repeat += 1) {
+      const started = process.hrtime.bigint();
+      childProcess.spawnSync(process.execPath, ['-e', `require(${JSON.stringify(pathTools.join(PLUGIN_ROOT, 'hooks', 'lastmile.js'))}).main('${roleName}')`], { input: JSON.stringify(payload) });
+      samples.push(Number(process.hrtime.bigint() - started) / 1e6);
+    }
+    timings[roleName] = Math.round(samples.sort((left, right) => left - right)[2]);
+  }
+  context.diagnostic(`median ms per ordinary Bash call: gate ${timings.gate}, record ${timings.record}`);
+  assert.ok(timings.gate < 1500 && timings.record < 1500);
+});
