@@ -1,0 +1,11 @@
+{
+  "entries": [
+    { "id": "gate", "events": ["PreToolUse"], "description": "Denies a new branch, issue or pull request beside open work" },
+    { "id": "record", "events": ["PostToolUse"], "description": "Records each successful, unmasked run of a .lastmile.json command against the working tree" },
+    { "id": "stop", "events": ["Stop", "SubagentStop"], "description": "Blocks once a turn when the tree changed and the .lastmile.json commands have not run since" },
+    { "id": "session", "events": ["SessionStart"], "description": "Injects the skill's core and proposes lastmile init where there is no .lastmile.json" },
+    { "id": "subagent", "events": ["SubagentStart"], "description": "Injects the skill's core into each subagent" },
+    { "id": "prompt", "events": ["UserPromptSubmit"], "description": "Counts turns and consumes the typed lastmile commands" },
+    { "id": "init", "events": [], "description": "The lastmile init proposal and command; not a hook of its own, switched off with LASTMILE_DISABLE=init" }
+  ]
+}

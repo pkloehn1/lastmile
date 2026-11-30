@@ -1,0 +1,909 @@
+'use strict';
+// lastmile hooks: one script, one role per hook event. hooks.json starts it as
+//   node -e "require(<plugin root>/hooks/lastmile.js).main('<role>')"
+// Roles (hook ids, see hooks.metadata.json):
+//   gate      PreToolUse    no new branch, issue or pull request beside open work
+//   record    PostToolUse   stores each successful, unmasked run of a .lastmile.json command
+//   stop      Stop, SubagentStop  blocks once a turn when the tree changed and those commands have not run since
+//   session   SessionStart  injects the skill's core; proposes `lastmile init` where there is no .lastmile.json
+//   subagent  SubagentStart injects the same core into each subagent
+//   prompt    UserPromptSubmit  counts turns; consumes `lastmile status|reset|off|split ok|init`
+// Switches: LASTMILE_GATE=remind|off, LASTMILE_DISABLE=<ids>, LASTMILE_SUBAGENT_CREATE=allow.
+// Standard library only. Every role exits 0; only the gate denies, and only once it has recognised a creation.
+
+const fileSystem = require('node:fs');
+const pathTools = require('node:path');
+
+const PLUGIN_ROOT = pathTools.join(__dirname, '..');
+const DEADLINE_MILLISECONDS = Number(process.env.LASTMILE_DEADLINE_MS || 10000); // well inside the 30 s hook timeout
+const MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
+const CORE_CHARACTER_CAP = 9000; // under Claude Code's 10,000-character cap on hook output
+const PRUNE_AFTER_DAYS = 14;
+
+function gateMode() {
+  const setting = String(process.env.LASTMILE_GATE || '').trim().toLowerCase();
+  return setting === 'off' || setting === 'remind' ? setting : 'on';
+}
+
+function disabledHooks() {
+  return new Set(String(process.env.LASTMILE_DISABLE || '').split(',').map((name) => name.trim()).filter(Boolean));
+}
+
+function sleepMilliseconds(milliseconds) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
+}
+
+// ------------------------------------------------------------------ state
+
+function stateDir() {
+  const pluginData = String(process.env.CLAUDE_PLUGIN_DATA || '').trim();
+  return pluginData || pathTools.join(require('node:os').tmpdir(), 'lastmile-state');
+}
+
+function sessionPath(sessionId, suffix) {
+  return pathTools.join(stateDir(), 'sessions', String(sessionId || 'none').replace(/[^A-Za-z0-9_-]/g, '_') + suffix);
+}
+
+function loadState(sessionId) {
+  try {
+    const state = JSON.parse(fileSystem.readFileSync(sessionPath(sessionId, '.json'), 'utf8'));
+    return state && typeof state === 'object' && !Array.isArray(state) ? state : {};
+  } catch (error) {
+    return {};
+  }
+}
+
+// Apply change(state) under a lock file. Without the lock, nothing is written.
+function updateState(sessionId, change) {
+  const stateFile = sessionPath(sessionId, '.json');
+  const lockFile = sessionPath(sessionId, '.lock');
+  fileSystem.mkdirSync(pathTools.dirname(stateFile), { recursive: true });
+  const giveUpAt = Date.now() + 3000;
+  for (;;) {
+    try {
+      fileSystem.closeSync(fileSystem.openSync(lockFile, 'wx'));
+      break;
+    } catch (error) {
+      try {
+        if (Date.now() - fileSystem.statSync(lockFile).mtimeMs > 15000) fileSystem.unlinkSync(lockFile); // left by a killed holder
+      } catch (statError) { /* the holder just released it */ }
+      if (Date.now() > giveUpAt) return loadState(sessionId);
+      sleepMilliseconds(20);
+    }
+  }
+  try {
+    const state = loadState(sessionId);
+    change(state);
+    const stagingFile = `${stateFile}.${process.pid}.staging`;
+    fileSystem.writeFileSync(stagingFile, JSON.stringify(state));
+    let replaced = false;
+    for (let attempt = 0; attempt < 50 && !replaced; attempt += 1) {
+      try {
+        fileSystem.renameSync(stagingFile, stateFile); // Windows refuses this while a reader holds the file open
+        replaced = true;
+      } catch (error) {
+        sleepMilliseconds(20);
+      }
+    }
+    if (!replaced) fileSystem.rmSync(stagingFile, { force: true });
+    return state;
+  } finally {
+    fileSystem.rmSync(lockFile, { force: true });
+  }
+}
+
+function logDecision(sessionId, event) {
+  try {
+    fileSystem.appendFileSync(sessionPath(sessionId, '.log.jsonl'), JSON.stringify({ recorded_at: new Date().toISOString(), ...event }) + '\n');
+  } catch (error) { /* the log is a convenience */ }
+}
+
+// The turn a call belongs to: the prompt id when Claude Code sends one, else the counted turn.
+function turnKey(hookPayload, state) {
+  return String(hookPayload.prompt_id || `turn-${state.turn || 0}`);
+}
+
+function pruneOldSessions() {
+  const cutoff = Date.now() - PRUNE_AFTER_DAYS * 86400000;
+  const folder = pathTools.join(stateDir(), 'sessions');
+  for (const name of safeList(folder)) {
+    try {
+      if (fileSystem.statSync(pathTools.join(folder, name)).mtimeMs < cutoff) fileSystem.rmSync(pathTools.join(folder, name), { force: true });
+    } catch (error) { /* already gone */ }
+  }
+}
+
+function safeList(folder) {
+  try {
+    return fileSystem.readdirSync(folder);
+  } catch (error) {
+    return [];
+  }
+}
+
+// ------------------------------------------------------------------ git
+
+function runCommand(program, commandArguments, options = {}) {
+  const result = require('node:child_process').spawnSync(program, commandArguments, {
+    cwd: options.workingDir || undefined, encoding: 'utf8', timeout: Math.max(options.timeoutMilliseconds || 5000, 100),
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' }, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true,
+  });
+  return { status: result.error ? -1 : result.status, output: result.stdout || '' };
+}
+
+function git(repo, gitArguments, timeoutMilliseconds) {
+  return runCommand('git', ['-C', repo, ...gitArguments], { timeoutMilliseconds });
+}
+
+// The nearest ancestor holding .git, found without running git.
+function repoRoot(directory) {
+  let candidate = pathTools.resolve(directory || '.');
+  for (;;) {
+    if (fileSystem.existsSync(pathTools.join(candidate, '.git'))) return candidate;
+    const parent = pathTools.dirname(candidate);
+    if (parent === candidate) return '';
+    candidate = parent;
+  }
+}
+
+// The commands in .lastmile.json: an array, null when there is no file, or an error message.
+function configuredCommands(repo) {
+  const configFile = pathTools.join(repo || '.', '.lastmile.json');
+  if (!repo || !fileSystem.existsSync(configFile)) return null;
+  try {
+    const settings = JSON.parse(fileSystem.readFileSync(configFile, 'utf8'));
+    const unknownKeys = Object.keys(settings).filter((key) => key !== 'test' && key !== 'artifact');
+    const commands = ['test', 'artifact'].flatMap((key) => settings[key] || []);
+    if (unknownKeys.length || !commands.every((entry) => typeof entry === 'string' && entry.trim())) {
+      throw new Error('only "test" and "artifact", each a list of command strings');
+    }
+    return commands.map(normalise);
+  } catch (error) {
+    return `.lastmile.json is not valid: ${error.message}`;
+  }
+}
+
+function normalise(commandText) {
+  try {
+    return splitStages(commandText, '.', false).map((stage) => stage.words.join(' ')).join(' ');
+  } catch (error) {
+    return commandText.trim().split(/\s+/).join(' ');
+  }
+}
+
+// What git tracks and stages, plus untracked files that are not ignored. `.claude/` is left out:
+// planning commands (ECC's /plan, /prp-*) write there, and that is not a change to the work.
+const FINGERPRINT_SCOPE = ['--', '.', ':(exclude).claude'];
+
+function fingerprint(repo) {
+  const status = git(repo, ['status', '--porcelain=v1', '-z', '--untracked-files=all', ...FINGERPRINT_SCOPE], 20000);
+  if (status.status !== 0) return null;
+  const digest = require('node:crypto').createHash('sha256');
+  digest.update(git(repo, ['rev-parse', '-q', '--verify', 'HEAD']).output + status.output);
+  digest.update(git(repo, ['diff', '--binary', 'HEAD', ...FINGERPRINT_SCOPE], 20000).output);
+  for (const entry of status.output.split('\0')) {
+    if (!entry.startsWith('?? ')) continue;
+    try {
+      const fileInfo = fileSystem.statSync(pathTools.join(repo, entry.slice(3)));
+      digest.update(`${entry}${fileInfo.size}${fileInfo.mtimeMs}`);
+    } catch (error) { /* removed meanwhile */ }
+  }
+  return digest.digest('hex');
+}
+
+// ------------------------------------------------------------------ shell parsing
+
+const WRAPPERS = new Set(['sudo', 'env', 'command', 'builtin', 'exec', 'nice', 'nohup', 'time', 'timeout', 'stdbuf', 'xargs']);
+const CHANGE_DIR = new Set(['cd', 'pushd', 'chdir', 'set-location', 'sl', 'push-location']);
+const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'pwsh', 'powershell', 'cmd']);
+const FORGE_TOOLS = new Set(['git', 'gh', 'glab']);
+const PRECHECK_TOOL = /(?:^|[\s;&|(`'"$=])(?:[^\s;&|'"]*[\\/])?(?:git|gh|glab)(?:\.exe)?(?=[\s'"])/i;
+const PRECHECK_VERB = /\b(?:switch|checkout|branch|worktree|stash|create|develop|api)\b/;
+const MCP_CREATE = /^mcp__.+__(create_issue|issue_write|create_branch|create_pull_request\w*|create_merge_request)$/;
+
+class ParseFailure extends Error {}
+
+// Words and separators. Handles single, double and ANSI-C quotes, backslash and backtick escapes,
+// here-documents (bodies dropped), PowerShell here-strings, comments and redirections (dropped).
+function tokenize(commandText, powershell) {
+  const tokens = [];
+  let word = '';
+  let inWord = false;
+  let position = 0;
+  const finishWord = () => {
+    if (inWord) tokens.push({ word });
+    word = '';
+    inWord = false;
+  };
+  const pendingHeredocs = [];
+  while (position < commandText.length) {
+    const char = commandText[position];
+    const pair = commandText.slice(position, position + 2);
+    if (powershell && !inWord && (pair === "@'" || pair === '@"') && commandText[position + 2] === '\n') {
+      const closing = commandText.indexOf(`\n${pair[1]}@`, position + 3);
+      if (closing < 0) throw new ParseFailure('unterminated here-string');
+      word = commandText.slice(position + 3, closing);
+      inWord = true;
+      position = closing + 3;
+    } else if (char === ' ' || char === '\t' || char === '\r') {
+      finishWord();
+      position += 1;
+    } else if (char === '\n') {
+      finishWord();
+      tokens.push({ separator: ';' });
+      position += 1;
+      for (const delimiter of pendingHeredocs.splice(0)) position = skipHeredocBody(commandText, position, delimiter);
+    } else if (char === '#' && !inWord) {
+      while (position < commandText.length && commandText[position] !== '\n') position += 1;
+    } else if (pair === '&&' || pair === '||') {
+      finishWord();
+      tokens.push({ separator: pair });
+      position += 2;
+    } else if (char === ';' || char === '|' || char === '&' || char === '(' || char === ')' || (char === '`' && !powershell)) {
+      finishWord();
+      tokens.push({ separator: char });
+      position += 1;
+    } else if (char === '<' && commandText[position + 1] === '<' && !powershell) {
+      finishWord();
+      const heredoc = /^<<-?\s*(['"]?)([\w.-]+)\1/.exec(commandText.slice(position));
+      if (!heredoc) throw new ParseFailure('unreadable here-document');
+      pendingHeredocs.push({ delimiter: heredoc[2], indented: heredoc[0].startsWith('<<-') });
+      position += heredoc[0].length;
+    } else if (char === '>' || char === '<') {
+      if (inWord && /^\d+$/.test(word)) inWord = false; // the file descriptor of `2>&1`
+      if (inWord) finishWord();
+      word = '';
+      position += 1;
+      while ('>&|'.includes(commandText[position] || 'x')) position += 1;
+      while (commandText[position] === ' ' || commandText[position] === '\t') position += 1;
+      const target = readWord(commandText, position, powershell); // the redirect target is dropped
+      position = target.end;
+    } else {
+      const piece = readPiece(commandText, position, powershell);
+      word += piece.text;
+      inWord = true;
+      position = piece.end;
+    }
+  }
+  if (pendingHeredocs.length) throw new ParseFailure('unterminated here-document');
+  finishWord();
+  return tokens;
+}
+
+function skipHeredocBody(commandText, position, heredoc) {
+  let lineStart = position;
+  while (lineStart < commandText.length) {
+    const lineEnd = commandText.indexOf('\n', lineStart);
+    const line = commandText.slice(lineStart, lineEnd < 0 ? commandText.length : lineEnd).replace(/\r$/, '');
+    const next = lineEnd < 0 ? commandText.length : lineEnd + 1;
+    if ((heredoc.indented ? line.replace(/^\t+/, '') : line) === heredoc.delimiter) return next;
+    lineStart = next;
+  }
+  throw new ParseFailure('unterminated here-document');
+}
+
+function readWord(commandText, start, powershell) {
+  let position = start;
+  let text = '';
+  while (position < commandText.length && !/[\s;&|()<>]/.test(commandText[position])) {
+    const piece = readPiece(commandText, position, powershell);
+    text += piece.text;
+    position = piece.end;
+  }
+  return { text, end: position };
+}
+
+// One quoted string, one escaped character, or one plain character.
+function readPiece(commandText, position, powershell) {
+  const char = commandText[position];
+  const escapeChar = powershell ? '`' : '\\';
+  if (char === "'" || (char === '$' && commandText[position + 1] === "'" && !powershell)) {
+    const ansi = char === '$';
+    let text = '';
+    let cursor = position + (ansi ? 2 : 1);
+    for (;;) {
+      if (cursor >= commandText.length) throw new ParseFailure('unterminated single quote');
+      const current = commandText[cursor];
+      if (ansi && current === '\\') {
+        text += commandText[cursor + 1] || '';
+        cursor += 2;
+      } else if (current === "'" && powershell && commandText[cursor + 1] === "'") {
+        text += "'";
+        cursor += 2;
+      } else if (current === "'") {
+        return { text, end: cursor + 1 };
+      } else {
+        text += current;
+        cursor += 1;
+      }
+    }
+  }
+  if (char === '"') {
+    let text = '';
+    let cursor = position + 1;
+    for (;;) {
+      if (cursor >= commandText.length) throw new ParseFailure('unterminated double quote');
+      const current = commandText[cursor];
+      if (current === escapeChar && cursor + 1 < commandText.length) {
+        const escaped = commandText[cursor + 1];
+        text += powershell || '"\\$`\n'.includes(escaped) ? escaped : current + escaped;
+        cursor += 2;
+      } else if (current === '"' && powershell && commandText[cursor + 1] === '"') {
+        text += '"';
+        cursor += 2;
+      } else if (current === '"') {
+        return { text, end: cursor + 1 };
+      } else {
+        text += current;
+        cursor += 1;
+      }
+    }
+  }
+  if (char === escapeChar && position + 1 < commandText.length) {
+    return { text: commandText[position + 1] === '\n' ? '' : commandText[position + 1], end: position + 2 };
+  }
+  return { text: char, end: position + 1 };
+}
+
+function programName(word) {
+  const name = String(word).split(/[\\/]/).pop().toLowerCase();
+  return name.endsWith('.exe') ? name.slice(0, -4) : name;
+}
+
+function expandVariables(text) {
+  const home = require('node:os').homedir();
+  return text
+    .replace(/\$env:(\w+)/gi, (whole, name) => process.env[name] ?? whole)
+    .replace(/\$\{(\w+)\}|\$(\w+)/g, (whole, braced, bare) => process.env[braced || bare] ?? whole)
+    .replace(/^~(?=$|[\\/])/, home);
+}
+
+// Simple commands with their directory, the separators around them and their environment prefix.
+function splitStages(commandText, workingDir, powershell, depth = 0) {
+  const stages = [];
+  let current = [];
+  let before = '';
+  let directory = workingDir;
+  let environment = {};
+  const tokens = [...tokenize(commandText, powershell), { separator: '' }];
+  for (const token of tokens) {
+    if (token.word !== undefined) {
+      current.push(token.word);
+      continue;
+    }
+    let words = current;
+    while (words.length && /^(?:\$env:)?[A-Za-z_]\w*=/i.test(words[0])) {
+      const assignment = words.shift();
+      const equals = assignment.indexOf('=');
+      environment[assignment.slice(0, equals).split(':').pop().toUpperCase()] = assignment.slice(equals + 1);
+    }
+    if (words.length && WRAPPERS.has(programName(words[0]))) {
+      const position = words.findIndex((word) => FORGE_TOOLS.has(programName(word)) || SHELLS.has(programName(word)));
+      words = position >= 0 ? words.slice(position) : [];
+    }
+    if (words.length) {
+      const name = programName(words[0]);
+      if (CHANGE_DIR.has(name) && words[1] && !words[1].startsWith('-')) {
+        directory = pathTools.resolve(directory, expandVariables(words[1]));
+      } else if (SHELLS.has(name) && depth < 3) {
+        const flagAt = words.findIndex((word, index) => index > 0 && /^(?:-[a-z]*c[a-z]*|-command|\/c)$/i.test(word));
+        if (flagAt > 0 && words[flagAt + 1] !== undefined) {
+          stages.push(...splitStages(words[flagAt + 1], directory, name === 'pwsh' || name === 'powershell', depth + 1));
+        }
+      }
+      stages.push({ words, directory, before, after: token.separator, environment: { ...environment }, nested: depth > 0 });
+      if (!powershell) environment = {}; // a bash prefix applies to one command; PowerShell's $env: lasts
+    }
+    current = [];
+    before = token.separator;
+  }
+  return stages;
+}
+
+// ------------------------------------------------------------------ recognising creations
+
+const BRANCH_READ_ONLY_LONG = new Set(['--delete', '--move', '--list', '--all', '--remotes', '--show-current', '--contains',
+  '--no-contains', '--merged', '--no-merged', '--verbose', '--set-upstream-to', '--unset-upstream', '--edit-description',
+  '--points-at', '--format', '--sort', '--column', '--help']);
+
+// The branch a git subcommand would create ("?" when unnamed), else ''.
+function createdBranch(subcommand, subArguments) {
+  const createLetters = { switch: 'cC', checkout: 'bB' }[subcommand];
+  if (createLetters) {
+    for (let index = 0; index < subArguments.length; index += 1) {
+      const argument = subArguments[index];
+      if (['--create', '--force-create', '--orphan'].includes(argument) || new RegExp(`^-[a-zA-Z]*[${createLetters}]$`).test(argument)) {
+        return subArguments[index + 1] || '?';
+      }
+      if (new RegExp(`^-[${createLetters}].`).test(argument)) return argument.slice(2);
+      if (/^--(?:force-)?create=|^--orphan=/.test(argument)) return argument.split('=').slice(1).join('=');
+    }
+    return '';
+  }
+  const positional = subArguments.filter((argument) => !argument.startsWith('-'));
+  const shortFlags = subArguments.filter((argument) => /^-[a-zA-Z]/.test(argument)).map((argument) => argument.slice(1)).join('');
+  const longFlags = new Set(subArguments.filter((argument) => argument.startsWith('--')).map((argument) => argument.split('=')[0]));
+  if (subcommand === 'branch') {
+    if (/[dDmMlarvuh]/.test(shortFlags) || [...longFlags].some((flag) => BRANCH_READ_ONLY_LONG.has(flag))) return '';
+    if (/[cC]/.test(shortFlags) || longFlags.has('--copy')) return positional[positional.length - 1] || '?';
+    return positional[0] || '';
+  }
+  if (subcommand === 'worktree' && subArguments[0] === 'add') {
+    const branchFlag = subArguments.findIndex((argument) => ['-b', '-B', '--orphan'].includes(argument));
+    if (branchFlag >= 0) return subArguments[branchFlag + 1] || '?';
+    if (subArguments.includes('--detach') || subArguments.includes('-d') || positional.length !== 2) return '';
+    return pathTools.basename(positional[1]); // `worktree add <path>` alone makes a branch named after it
+  }
+  if (subcommand === 'stash' && subArguments[0] === 'branch') return subArguments[1] || '?';
+  return '';
+}
+
+function creationsIn(stage) {
+  const words = stage.words;
+  const name = programName(words[0]);
+  if (name === 'git') {
+    let directory = stage.directory;
+    let position = 1;
+    while (position < words.length && words[position].startsWith('-')) {
+      if (['-C', '-c', '--git-dir', '--work-tree'].includes(words[position]) && position + 1 < words.length) {
+        if (words[position] === '-C') directory = pathTools.resolve(directory, expandVariables(words[position + 1]));
+        position += 1;
+      }
+      position += 1;
+    }
+    const branchName = position < words.length ? createdBranch(words[position].toLowerCase(), words.slice(position + 1)) : '';
+    return branchName ? [{ kind: 'branch', directory, repoSlug: '', branchName }] : [];
+  }
+  const repoFlag = words.findIndex((word) => word === '-R' || word === '--repo');
+  const repoSlug = repoFlag >= 0 && words[repoFlag + 1] ? words[repoFlag + 1] : '';
+  const plainWords = words.slice(1).filter((word) => !word.startsWith('-')).map((word) => word.toLowerCase());
+  const leading = plainWords.slice(0, 2).join(' ');
+  if (name === 'glab' && (leading === 'issue create' || leading === 'mr create')) {
+    return [{ kind: leading === 'issue create' ? 'issue' : 'merge request', directory: stage.directory, repoSlug: '', branchName: '?' }];
+  }
+  if (name !== 'gh') return [];
+  const ghKinds = { 'issue create': 'issue', 'pr create': 'pull request', 'issue develop': 'branch' };
+  if (ghKinds[leading]) return [{ kind: ghKinds[leading], directory: stage.directory, repoSlug, branchName: '?' }];
+  if (plainWords[0] === 'api') {
+    const joined = words.join(' ');
+    const methodGiven = /(?:-X|--method)[\s=]*(\w+)/i.exec(joined);
+    const posts = methodGiven ? methodGiven[1].toUpperCase() === 'POST' : /\s(?:-f|-F|--field|--raw-field|--input)[\s=]/.test(joined);
+    const endpoint = /repos\/[^/\s]+\/[^/\s?]+\/(issues|pulls|git\/refs)\/?(?:\s|$|\?)/.exec(joined);
+    if (posts && endpoint) {
+      return [{ kind: { issues: 'issue', pulls: 'pull request' }[endpoint[1]] || 'branch', directory: stage.directory, repoSlug, branchName: '?' }];
+    }
+    if (/\bgraphql\b/.test(joined) && /\bcreate(?:Issue|PullRequest|Ref)\b/.test(joined)) {
+      return [{ kind: 'issue', directory: stage.directory, repoSlug, branchName: '?' }];
+    }
+  }
+  return [];
+}
+
+// Every creation the call makes. Anything that cannot be parsed creates nothing the gate can see.
+function recognise(hookPayload) {
+  const toolName = String(hookPayload.tool_name || '');
+  const toolInput = hookPayload.tool_input || {};
+  const cwd = String(hookPayload.cwd || process.cwd());
+  const mcpMatch = MCP_CREATE.exec(toolName);
+  if (mcpMatch) {
+    if (mcpMatch[1] === 'issue_write' && String(toolInput.method || 'create').toLowerCase() !== 'create') return [];
+    const repoSlug = toolInput.owner && toolInput.repo ? `${toolInput.owner}/${toolInput.repo}` : '';
+    return [{ kind: mcpMatch[1] === 'create_branch' ? 'branch' : 'issue', directory: cwd, repoSlug, branchName: '?' }];
+  }
+  const commandText = toolName === 'Bash' || toolName === 'PowerShell' ? String(toolInput.command || '') : '';
+  if (!PRECHECK_TOOL.test(commandText) || !PRECHECK_VERB.test(commandText)) return [];
+  try {
+    return splitStages(commandText, cwd, toolName === 'PowerShell').flatMap(creationsIn);
+  } catch (error) {
+    if (error instanceof ParseFailure) return [];
+    throw error;
+  }
+}
+
+// ------------------------------------------------------------------ the gate
+
+function ghProgram() {
+  const fakeGh = String(process.env.LASTMILE_GH || '');
+  if (!fakeGh) return { program: 'gh', prefix: [] };
+  return fakeGh.endsWith('.js') ? { program: process.execPath, prefix: [fakeGh] } : { program: fakeGh, prefix: [] };
+}
+
+// Open pull requests of yours (one gh call), plus the current branch's unpushed commits.
+function openWork(creation, repo, startedAt) {
+  const remaining = () => DEADLINE_MILLISECONDS - (Date.now() - startedAt);
+  const items = [];
+  const notes = [];
+  const currentBranch = repo ? git(repo, ['symbolic-ref', '-q', '--short', 'HEAD'], remaining()).output.trim() : '';
+  const { program, prefix } = ghProgram();
+  const ghArguments = [...prefix, 'pr', 'list', '--author', '@me', '--state', 'open', '--json', 'number,headRefName,title', '--limit', '100'];
+  if (creation.repoSlug) ghArguments.push('--repo', creation.repoSlug);
+  const listed = runCommand(program, ghArguments, { workingDir: repo, timeoutMilliseconds: Math.min(8000, remaining() - 1000) });
+  let pullRequests = null;
+  try {
+    pullRequests = listed.status === 0 ? JSON.parse(listed.output) : null;
+  } catch (error) { /* not JSON */ }
+  if (!Array.isArray(pullRequests)) {
+    pullRequests = [];
+    notes.push('open pull requests could not be read with gh, so only the current branch was checked');
+  }
+  for (const pullRequest of pullRequests) {
+    if (creation.kind === 'pull request' && pullRequest.headRefName === currentBranch) continue;
+    items.push(`- ${pullRequest.headRefName} (PR #${pullRequest.number}: ${pullRequest.title || ''})`);
+  }
+  const originUrl = repo ? git(repo, ['remote', 'get-url', 'origin'], remaining()).output.trim().toLowerCase() : '';
+  const sameRepo = !creation.repoSlug || originUrl.includes(creation.repoSlug.toLowerCase().replace(/\.git$/, ''));
+  const defaultRef = repo ? git(repo, ['symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD'], remaining()).output.trim() : '';
+  const defaultBranch = defaultRef.split('/').slice(1).join('/') || 'main';
+  if (sameRepo && currentBranch && creation.kind !== 'pull request' && currentBranch !== defaultBranch) {
+    const hasUpstream = git(repo, ['rev-parse', '-q', '--verify', '@{upstream}'], remaining()).status === 0;
+    const baseRef = hasUpstream ? '@{upstream}' : defaultRef;
+    const ahead = baseRef ? Number(git(repo, ['rev-list', '--count', `${baseRef}..HEAD`], remaining()).output.trim()) : 0;
+    if (ahead > 0 && !items.some((item) => item.startsWith(`- ${currentBranch} (`))) {
+      items.push(`- ${currentBranch} (current branch, ${ahead} unpushed commit${ahead === 1 ? '' : 's'})`);
+    }
+  }
+  return { items, notes };
+}
+
+function preToolAnswer(decision, reason) {
+  if (gateMode() === 'remind') return { hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: reason } };
+  return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: decision, permissionDecisionReason: reason } };
+}
+
+function gate(hookPayload) {
+  const sessionId = String(hookPayload.session_id || '');
+  const creations = recognise(hookPayload);
+  if (!creations.length || loadState(sessionId).off) return null;
+  try { // a creation is recognised: from here on, any failure denies
+    return decide(hookPayload, sessionId, creations);
+  } catch (error) {
+    return preToolAnswer('deny', `lastmile gate could not check this ${creations[0].kind} (${error.message}), so it was not `
+      + 'created. The user can type lastmile off, or start Claude Code with LASTMILE_GATE=off.');
+  }
+}
+
+function decide(hookPayload, sessionId, creations) {
+  const startedAt = Date.now();
+  const agentId = hookPayload.agent_id;
+  const checked = new Map();
+  const cwd = String(hookPayload.cwd || '');
+  for (const creation of creations) {
+    const resolvable = creation.directory && fileSystem.existsSync(creation.directory);
+    const repo = repoRoot(resolvable ? creation.directory : cwd);
+    const named = creation.branchName && creation.branchName !== '?';
+    if (named && repo && git(repo, ['rev-parse', '-q', '--verify', `refs/heads/${creation.branchName}`]).status === 0) continue;
+    const checkKey = `${repo}|${creation.repoSlug}|${creation.kind === 'pull request'}`;
+    if (!checked.has(checkKey)) checked.set(checkKey, openWork(creation, repo, startedAt));
+    const { items, notes } = checked.get(checkKey);
+    if (!items.length) continue;
+    const where = creation.repoSlug || repo || 'this repository';
+    const listing = [...items, ...notes.map((note) => `Note: ${note}.`)].join('\n');
+    const state = loadState(sessionId);
+    if (agentId) {
+      if (String(process.env.LASTMILE_SUBAGENT_CREATE || '').trim().toLowerCase() === 'allow') continue;
+      logDecision(sessionId, { decision: 'deny-subagent', repo: where, kind: creation.kind });
+      return preToolAnswer('deny', `lastmile: ${where} has open work:\n${listing}\nSubagents never create a branch, issue or `
+        + 'pull request beside open work, and have no override. Stop, and report to your caller what you would have '
+        + 'created and which open branch it belongs on.');
+    }
+    const approval = state.split_ok || {};
+    if ((approval.repo === '*' || approval.repo === where) && (state.turn || 0) <= (approval.turn || 0) + 1) {
+      updateState(sessionId, (latest) => { delete latest.split_ok; });
+      logDecision(sessionId, { decision: 'allow-split-ok', repo: where, kind: creation.kind });
+      continue;
+    }
+    if (stagesOrEmpty(hookPayload).some((stage) => 'LASTMILE_SPLIT' in stage.environment)) {
+      logDecision(sessionId, { decision: 'ask', repo: where, kind: creation.kind });
+      return preToolAnswer('ask', `lastmile: create a ${creation.kind} in ${where} beside this open work?\n${listing}`);
+    }
+    updateState(sessionId, (latest) => { latest.last_denied = where; });
+    logDecision(sessionId, { decision: 'deny', repo: where, kind: creation.kind });
+    const firstBranch = items[0].slice(2).split(' (')[0];
+    return preToolAnswer('deny', `lastmile: ${where} already has open work, so this ${creation.kind} is not created:\n${listing}\n`
+      + 'Bundle test: work that documents, tests, enforces or configures what an open branch ships goes on that branch as its '
+      + `own commit with its own Closes #N (git switch ${firstBranch}). Two lines never earn an issue.\nTo create it anyway: `
+      + 're-send the command prefixed with LASTMILE_SPLIT=1 (PowerShell: $env:LASTMILE_SPLIT=1;) and the user is asked, or '
+      + 'the user types: lastmile split ok');
+  }
+  return null;
+}
+
+function stagesOrEmpty(hookPayload) {
+  try {
+    const toolInput = hookPayload.tool_input || {};
+    return splitStages(String(toolInput.command || ''), String(hookPayload.cwd || '.'), hookPayload.tool_name === 'PowerShell');
+  } catch (error) {
+    return [];
+  }
+}
+
+// ------------------------------------------------------------------ evidence
+
+// True when the tool's success can only mean this stage succeeded: no pipe, ||, ;, & or nesting.
+function statusIsItsOwn(stage) {
+  return !stage.nested && !['|', '||', '(', '`'].includes(stage.before) && (stage.after === '' || stage.after === '&&');
+}
+
+function record(hookPayload) {
+  const sessionId = String(hookPayload.session_id || '');
+  const toolName = String(hookPayload.tool_name || '');
+  const toolInput = hookPayload.tool_input || {};
+  const state = loadState(sessionId);
+  if (['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(toolName)) {
+    const editedFile = String(toolInput.file_path || toolInput.notebook_path || '');
+    const repo = editedFile ? repoRoot(pathTools.dirname(editedFile)) : '';
+    if (repo) {
+      const currentTurn = turnKey(hookPayload, state);
+      updateState(sessionId, (latest) => {
+        latest.repos = latest.repos || {};
+        latest.repos[repo] = latest.repos[repo] || { prior: null };
+        latest.repos[repo].edited_turn = currentTurn;
+      });
+    }
+    return null;
+  }
+  const toolResponse = hookPayload.tool_response || {};
+  if (hookPayload.hook_event_name === 'PostToolUseFailure' || toolInput.run_in_background || toolResponse.interrupted) return null;
+  const commandText = String(toolInput.command || '');
+  const cwd = String(hookPayload.cwd || '');
+  const knownRepos = new Set([repoRoot(cwd), ...Object.keys(state.repos || {})].filter(Boolean));
+  const wanted = new Map();
+  for (const repo of knownRepos) {
+    const commands = configuredCommands(repo);
+    if (Array.isArray(commands) && commands.some((entry) => commandText.includes(entry.split(' ')[0]))) wanted.set(repo, commands);
+  }
+  if (!wanted.size) return null;
+  let parsed;
+  try {
+    parsed = splitStages(commandText, cwd, toolName === 'PowerShell');
+  } catch (error) {
+    return null;
+  }
+  const runs = parsed.filter(statusIsItsOwn)
+    .map((stage) => ({ repo: repoRoot(stage.directory), text: stage.words.join(' ') }))
+    .filter((run) => (wanted.get(run.repo) || []).includes(run.text));
+  if (!runs.length) return null;
+  const treePrints = new Map(runs.map((run) => [run.repo, fingerprint(run.repo)]));
+  updateState(sessionId, (latest) => {
+    latest.repos = latest.repos || {};
+    for (const run of runs) {
+      if (!treePrints.get(run.repo)) continue;
+      const entry = latest.repos[run.repo] = latest.repos[run.repo] || { prior: null };
+      entry.runs = { ...(entry.runs || {}), [run.text]: treePrints.get(run.repo) };
+    }
+  });
+  return null;
+}
+
+function stop(hookPayload) {
+  const sessionId = String(hookPayload.session_id || '');
+  const state = loadState(sessionId);
+  if (state.off) return null;
+  const agentId = hookPayload.agent_id;
+  const currentTurn = turnKey(hookPayload, state);
+  const blockMark = agentId ? `agent-${agentId}` : currentTurn;
+  const missing = [];
+  const reminders = [];
+  const currentPrints = {};
+  for (const [repo, entry] of Object.entries(state.repos || {})) {
+    const commands = configuredCommands(repo);
+    if (commands === null) {
+      if (entry.edited_turn === currentTurn) reminders.push(repo);
+      continue;
+    }
+    currentPrints[repo] = fingerprint(repo);
+    const unchanged = entry.prior !== null && entry.prior !== undefined && currentPrints[repo] === entry.prior;
+    if (!currentPrints[repo] || unchanged) continue;
+    if (typeof commands === 'string') {
+      missing.push(`${repo}: ${commands}`);
+      continue;
+    }
+    for (const command of commands) {
+      if ((entry.runs || {})[command] !== currentPrints[repo]) missing.push(`${repo}: \`${command}\` has not succeeded since the tree last changed`);
+    }
+  }
+  const doneMarks = state.blocked || [];
+  const eventName = hookPayload.hook_event_name || 'Stop';
+  if (missing.length && !doneMarks.includes(`${blockMark}:noted`)) {
+    // One block per turn. When another Stop hook already continued the turn, or after our block: context, once.
+    const blocking = gateMode() === 'on' && !hookPayload.stop_hook_active && !doneMarks.includes(`${blockMark}:block`);
+    const newMark = `${blockMark}:${blocking ? 'block' : 'noted'}`;
+    updateState(sessionId, (latest) => { latest.blocked = [...(latest.blocked || []), newMark]; });
+    logDecision(sessionId, { decision: blocking ? 'block' : 'context', agent: agentId || '', missing });
+    const reason = `lastmile: files changed, and these .lastmile.json commands have not succeeded since:\n${missing.map((item) => `- ${item}`).join('\n')}\n`
+      + 'Run them and report what they printed, or say plainly which you did not run and why.';
+    if (blocking) return { decision: 'block', reason };
+    return { hookSpecificOutput: { hookEventName: eventName, additionalContext: reason } };
+  }
+  if (!agentId) { // the main turn closes: this tree is the next turn's starting point
+    updateState(sessionId, (latest) => {
+      for (const [repo, treePrint] of Object.entries(currentPrints)) {
+        if (treePrint && latest.repos && latest.repos[repo]) latest.repos[repo].prior = treePrint;
+      }
+    });
+  }
+  if (reminders.length && !doneMarks.includes(`remind-${blockMark}`)) {
+    updateState(sessionId, (latest) => { latest.blocked = [...(latest.blocked || []), `remind-${blockMark}`]; });
+    return { hookSpecificOutput: { hookEventName: eventName, additionalContext: `lastmile: files changed this turn in ${reminders.join(', ')}, `
+      + 'which has no .lastmile.json, so nothing checks that the tests or the artifact ran. Say what you ran, or that you did not.' } };
+  }
+  return null;
+}
+
+// ------------------------------------------------------------------ core, installer, user commands
+
+function skillCore(skillFile = pathTools.join(PLUGIN_ROOT, 'skills', 'lastmile', 'SKILL.md')) {
+  let skillText = '';
+  try {
+    skillText = fileSystem.readFileSync(skillFile, 'utf8');
+  } catch (error) {
+    return '';
+  }
+  const section = /^## Core\n[\s\S]*?(?=^## |(?![\s\S]))/m.exec(skillText);
+  if (!section) return '';
+  const core = section[0].trim();
+  if (core.length <= CORE_CHARACTER_CAP) return core;
+  return core.slice(0, CORE_CHARACTER_CAP) + `\n[lastmile: core cut at ${CORE_CHARACTER_CAP} characters; read the rest in ${skillFile}]`;
+}
+
+// The test command a repository's files point to, from a short table. Artifact commands are the user's to name.
+function detectTestCommands(repo) {
+  const exists = (name) => fileSystem.existsSync(pathTools.join(repo, name));
+  const read = (name) => {
+    try {
+      return fileSystem.readFileSync(pathTools.join(repo, name), 'utf8');
+    } catch (error) {
+      return '';
+    }
+  };
+  const rootFiles = safeList(repo);
+  if (rootFiles.some((name) => /\.(?:sln|slnx|csproj|fsproj)$/i.test(name))) return ['dotnet test'];
+  try {
+    const testScript = (JSON.parse(read('package.json') || '{}').scripts || {}).test;
+    if (testScript && !/no test specified/.test(testScript)) return ['npm test'];
+  } catch (error) { /* not JSON */ }
+  if (/^test\s*:/m.test(read('Makefile') + read('GNUmakefile'))) return ['make test'];
+  if (exists('go.mod')) return ['go test ./...'];
+  if (exists('Cargo.toml')) return ['cargo test'];
+  if (exists('pytest.ini') || /\[tool\.pytest/.test(read('pyproject.toml'))) return ['python -m pytest'];
+  return [];
+}
+
+// Why `lastmile init` would not write here, or '' when it would.
+function initRefusal(repo) {
+  if (disabledHooks().has('init')) return 'LASTMILE_DISABLE includes init';
+  if (!repo) return 'this is not inside a git repository';
+  if (fileSystem.existsSync(pathTools.join(repo, '.lastmile.json'))) return '.lastmile.json already exists, and is never overwritten';
+  if (git(repo, ['check-ignore', '-q', '.lastmile.json']).status === 0) return '.lastmile.json would be ignored by git here';
+  if (!detectTestCommands(repo).length) return 'no test command was detected; write .lastmile.json by hand (see the lastmile README)';
+  return '';
+}
+
+function session(hookPayload) {
+  const core = skillCore();
+  const repo = repoRoot(String(hookPayload.cwd || ''));
+  const proposal = repo && !disabledHooks().has('init') && !initRefusal(repo)
+    ? `lastmile: ${repo} has no .lastmile.json, so nothing checks that tests ran before a turn ends. Type \`lastmile init\` to `
+      + `write one with test: ${JSON.stringify(detectTestCommands(repo))} and an empty artifact list for you to fill in.` : '';
+  if (!core && !proposal) return null;
+  const response = { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: [core, proposal].filter(Boolean).join('\n\n') } };
+  if (proposal) response.systemMessage = proposal;
+  return response;
+}
+
+function subagent(hookPayload) {
+  const core = skillCore();
+  if (!core || loadState(String(hookPayload.session_id || '')).off) return null;
+  return { hookSpecificOutput: { hookEventName: 'SubagentStart', additionalContext: core } };
+}
+
+function statusReport(sessionId) {
+  const state = loadState(sessionId);
+  const lines = [`lastmile: turn ${state.turn || 0}, LASTMILE_GATE=${gateMode()}${state.off ? ', off for this session' : ''}`];
+  for (const [repo, entry] of Object.entries(state.repos || {})) {
+    const commands = configuredCommands(repo);
+    if (!Array.isArray(commands)) continue;
+    const currentPrint = fingerprint(repo);
+    const stale = commands.filter((command) => (entry.runs || {})[command] !== currentPrint);
+    lines.push(`${repo}: ${stale.length ? `not run since the last change: ${stale.join(', ')}` : 'every configured command ran at the current tree'}`);
+  }
+  if (state.split_ok) lines.push(`split approved for the next creation in ${state.split_ok.repo}`);
+  lines.push(`state and decision log: ${pathTools.join(stateDir(), 'sessions')}`);
+  return lines.join('\n');
+}
+
+function initialise(hookPayload, sessionId) {
+  const repo = repoRoot(String(hookPayload.cwd || ''));
+  const refusal = initRefusal(repo);
+  if (refusal) return `lastmile init: nothing written, because ${refusal}.`;
+  const configFile = pathTools.join(repo, '.lastmile.json');
+  const testCommands = detectTestCommands(repo);
+  fileSystem.writeFileSync(configFile, JSON.stringify({ test: testCommands, artifact: [] }, null, 2) + '\n', { flag: 'wx' });
+  const treePrint = fingerprint(repo);
+  updateState(sessionId, (latest) => {
+    latest.repos = latest.repos || {};
+    latest.repos[repo] = { ...(latest.repos[repo] || {}), prior: treePrint };
+  });
+  return `lastmile init: wrote ${configFile} with test: ${JSON.stringify(testCommands)} and artifact: []. Add the command that `
+    + 'builds or runs what users receive to "artifact", and commit the file with your next change.';
+}
+
+function prompt(hookPayload) {
+  const sessionId = String(hookPayload.session_id || '');
+  const typed = /^\s*lastmile\s+(status|reset|off|split\s+ok|init)\s*[.!]?\s*$/i.exec(String(hookPayload.prompt || ''));
+  if (!typed) {
+    pruneOldSessions();
+    const repo = repoRoot(String(hookPayload.cwd || ''));
+    const unseen = Array.isArray(configuredCommands(repo)) && !(loadState(sessionId).repos || {})[repo];
+    const startingPrint = unseen ? fingerprint(repo) : null;
+    updateState(sessionId, (latest) => {
+      latest.turn = (latest.turn || 0) + 1;
+      if (startingPrint) latest.repos = { ...(latest.repos || {}), [repo]: { prior: startingPrint } };
+    });
+    return null;
+  }
+  const commandWord = typed[1].toLowerCase().split(/\s+/).join(' ');
+  let message;
+  if (commandWord === 'status') message = statusReport(sessionId);
+  else if (commandWord === 'init') message = initialise(hookPayload, sessionId);
+  else if (commandWord === 'reset') {
+    updateState(sessionId, (latest) => { for (const key of Object.keys(latest)) delete latest[key]; });
+    message = "lastmile: this session's state is cleared and the hooks are on.";
+  } else if (commandWord === 'off') {
+    updateState(sessionId, (latest) => { latest.off = true; });
+    message = 'lastmile: the hooks are off for this session; lastmile reset switches them back on.';
+  } else {
+    const state = updateState(sessionId, (latest) => { latest.split_ok = { repo: latest.last_denied || '*', turn: latest.turn || 0 }; });
+    message = `lastmile: the next branch, issue or pull request in ${state.split_ok.repo} is approved by you.`;
+  }
+  logDecision(sessionId, { decision: `user-${commandWord.replace(' ', '-')}` });
+  return { decision: 'block', reason: message, hookSpecificOutput: { hookEventName: 'UserPromptSubmit', suppressOriginalPrompt: true } };
+}
+
+// ------------------------------------------------------------------ entry point
+
+const ROLES = { gate, record, stop, session, subagent, prompt };
+
+function readPayload() {
+  const chunks = [];
+  let total = 0;
+  const chunk = Buffer.alloc(65536);
+  const giveUpAt = Date.now() + 5000;
+  for (;;) {
+    let bytesRead = 0;
+    try {
+      bytesRead = fileSystem.readSync(0, chunk, 0, chunk.length, null);
+    } catch (error) {
+      if (error.code === 'EAGAIN' && Date.now() < giveUpAt) {
+        sleepMilliseconds(10);
+        continue;
+      }
+      if (error.code === 'EOF' || error.code === 'EAGAIN') break;
+      throw error;
+    }
+    if (bytesRead === 0) break;
+    chunks.push(Buffer.from(chunk.subarray(0, bytesRead)));
+    total += bytesRead;
+    if (total > MAX_PAYLOAD_BYTES) throw new Error('the hook input is larger than 8 MB, so it was not checked');
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, ''));
+}
+
+// Answer one hook call. Always exits 0; writes nothing when there is nothing to say.
+function main(roleName) {
+  const role = ROLES[roleName];
+  let response = null;
+  if (role && gateMode() !== 'off' && !disabledHooks().has(roleName)) {
+    try {
+      const hookPayload = readPayload();
+      response = hookPayload && typeof hookPayload === 'object' ? role(hookPayload) : null;
+    } catch (error) { // before a creation is recognised, every failure lets the call through
+      response = { systemMessage: `lastmile ${roleName} hook let the call through: ${error.message}` };
+    }
+  }
+  if (response) fileSystem.writeSync(1, JSON.stringify(response));
+  process.exitCode = 0;
+}
+
+module.exports = { main, ROLES, tokenize, splitStages, recognise, gate, record, stop, session, subagent, prompt, skillCore,
+  detectTestCommands, initRefusal, fingerprint, turnKey, loadState, updateState, openWork, runCommand, CORE_CHARACTER_CAP };
