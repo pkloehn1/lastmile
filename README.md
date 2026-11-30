@@ -111,9 +111,17 @@ tested against a fake `glab`, not against a live GitLab.
 A read that fails denies the creation, because open work the gate cannot see is
 not taken to be none. That covers a CLI that is missing, not signed in, timed
 out, answering with an HTTP error, or printing something other than JSON. The
-reason names the tool and the fix: `glab auth login --hostname <host>` or
-`gh auth login`, or install the tool. Both ways past a denial work as for open
-work:
+reason names the real cause and the fix that matches it:
+- **Not installed, or not on the PATH** of the terminal Claude Code started from:
+  install it, or start Claude Code from a new terminal, because a terminal
+  opened before an install does not see it.
+- **Not signed in:** the tool's own first line of error, then
+  `glab auth login --hostname <host>` or `gh auth login`.
+- **Another failure,** such as an HTTP error: the tool's own first line of
+  error. Anything shaped like a token is hidden.
+- **No answer in time,** or an answer that is not JSON: said as such.
+
+Both ways past a denial work as for open work:
 - `LASTMILE_SPLIT=1` turns it into a prompt for you;
 - `lastmile split ok` passes the next creation.
 
@@ -143,7 +151,7 @@ So a `grep`, `echo`, commit message or here-document that mentions
 
 | Who | What happens, and the way forward |
 |---|---|
-| Main session | Denied. The reason lists the open work and the bundle test: put the work on the open branch with `git switch <branch>`. To create it anyway, either re-send the command prefixed with `LASTMILE_SPLIT=1` (PowerShell: `$env:LASTMILE_SPLIT=1;`) and you are asked to approve, or you type `lastmile split ok`. |
+| Main session | Denied. The reason starts "Not created:", lists what is open, and tells the model to stop and tell you, in plain words, what is open and what your choices are: put the work on the open branch (`git switch <branch>`), or create it anyway. The model may re-send the command prefixed with `LASTMILE_SPLIT=1` (PowerShell: `$env:LASTMILE_SPLIT=1;`) only after you say so in your own words, and you then confirm at the permission prompt, which stays the control. Or you type `lastmile split ok`. |
 | Subagent | Denied, with no override. The subagent reports to its caller what it would have created. You can allow subagent creations for a session started with `LASTMILE_SUBAGENT_CREATE=allow`. |
 
 The gate fails closed only once it has recognised a creation. Before that point,
@@ -262,10 +270,29 @@ is real configuration and the commit is yours.
 Type one as the whole prompt. The hook consumes it and shows you the answer, and
 the model never sees it.
 
+Claude Code shows the answer under its own label, "UserPromptSubmit operation
+blocked by hook". That is only how it presents a hook that consumes a prompt:
+the hooks documentation offers no other way to answer without passing the text
+to Claude. So every answer starts with the command and the time, then the
+outcome, and ends with "Handled by lastmile; nothing was sent to Claude.":
+
+```text
+lastmile off (23:04:17): lastmile is OFF for this session.
+Type lastmile reset to turn it back on.
+Handled by lastmile; nothing was sent to Claude.
+```
+
+The documentation does not say the input box is cleared after such an answer,
+and in practice the text stays there, so Enter sends it again. A repeat is
+harmless:
+- a second `lastmile off` says it was already off, and since when;
+- a second `lastmile split ok` within a minute grants no second creation;
+- a second `lastmile init confirm` says the file was already written.
+
 | Command | Does |
 |---|---|
 | `lastmile status` | Shows each repository's verify state and what has not run since the last change, a pending split approval, and where the decision log is |
-| `lastmile split ok` | Approves the next branch, issue or pull request in the repository last refused, within the next turn |
+| `lastmile split ok` | Approves one new branch, issue or pull request in the repository last refused, within the next turn; a repeat within a minute grants nothing more |
 | `lastmile init` | Shows the `.lastmile.json` it would write, and where (above) |
 | `lastmile init confirm` | Writes the file that `lastmile init` showed |
 | `lastmile off` | Switches every lastmile hook off for this session (the prompt hook still reads your commands, so `lastmile reset` works) |

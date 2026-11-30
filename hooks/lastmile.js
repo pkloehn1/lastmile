@@ -129,9 +129,11 @@ function safeList(folder) {
 function runCommand(program, commandArguments, options = {}) {
   const result = require('node:child_process').spawnSync(program, commandArguments, {
     cwd: options.workingDir || undefined, encoding: 'utf8', timeout: Math.max(options.timeoutMilliseconds || 5000, 100),
-    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' }, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true,
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
   });
-  return { status: result.error ? -1 : result.status, output: result.stdout || '' };
+  const errorCode = result.error ? result.error.code : '';
+  return { status: result.error ? -1 : result.status, output: result.stdout || '', errorText: result.stderr || '',
+    missing: errorCode === 'ENOENT', timedOut: errorCode === 'ETIMEDOUT' };
 }
 
 function git(repo, gitArguments, timeoutMilliseconds) {
@@ -590,25 +592,51 @@ function parsedList(listed) {
   }
 }
 
+// The first line of a tool's own error, trimmed, with anything shaped like a token removed.
+function firstErrorLine(errorText) {
+  const line = String(errorText).replace(/\x1b\[[0-9;]*m/g, '').split(/\r?\n/).map((text) => text.trim()).find(Boolean) || '';
+  return line.replace(/\b(?:gh[opsu]_|github_pat_|glpat-)[\w-]+|\b[\w-]{32,}\b/g, '[hidden]').slice(0, 200);
+}
+
+// Why a forge read failed, in plain words, with the fix that matches the cause.
+function readFailure(listed, tool, signIn) {
+  if (listed.missing) {
+    return `${tool} was not found. Install it; if it is installed, start Claude Code from a new terminal, because a terminal `
+      + 'opened before the install does not see it.';
+  }
+  if (listed.timedOut) return `${tool} did not answer in time. Check the network, then try again.`;
+  const said = firstErrorLine(listed.errorText);
+  if (listed.status !== 0 && said && /auth|log ?in|token|credential|401|403/i.test(said)) {
+    return `${tool} is not signed in: "${said}". Sign in with \`${signIn}\`, then try again.`;
+  }
+  if (listed.status !== 0) return `${tool} failed: "${said || `exit code ${listed.status}`}". Fix what it reports, then try again.`;
+  return `${tool} answered with something lastmile could not read.`;
+}
+
+function forgeAnswer(listed, tool, signIn, label, toRequest) {
+  const requests = parsedList(listed);
+  return { label, requests: requests && requests.map(toRequest), cause: requests ? '' : readFailure(listed, tool, signIn) };
+}
+
 // Your open pull requests on GitHub: `gh pr list --author @me --state open`.
 function listGitHub(creation, repo, remaining) {
   const { program, prefix } = forgeProgram('gh', 'LASTMILE_GH');
   const ghArguments = [...prefix, 'pr', 'list', '--author', '@me', '--state', 'open', '--json', 'number,headRefName,title', '--limit', '100'];
   if (creation.repoSlug) ghArguments.push('--repo', creation.repoSlug);
-  const requests = parsedList(runCommand(program, ghArguments, { workingDir: repo, timeoutMilliseconds: Math.min(8000, remaining() - 1000) }));
-  return { label: 'pull requests', tool: 'gh', requests: requests && requests.map((pullRequest) =>
-    ({ branch: pullRequest.headRefName, reference: `PR #${pullRequest.number}`, title: pullRequest.title })) };
+  const listed = runCommand(program, ghArguments, { workingDir: repo, timeoutMilliseconds: Math.min(8000, remaining() - 1000) });
+  return forgeAnswer(listed, 'gh', 'gh auth login', 'pull requests', (pullRequest) =>
+    ({ branch: pullRequest.headRefName, reference: `PR #${pullRequest.number}`, title: pullRequest.title }));
 }
 
 // Your open merge requests on GitLab, for the repository glab finds from the working directory:
 // `glab api -X GET projects/:fullpath/merge_requests -f state=opened -f scope=created_by_me -f per_page=100`.
-function listGitLab(repo, remaining) {
+function listGitLab(repo, host, remaining) {
   const { program, prefix } = forgeProgram('glab', 'LASTMILE_GLAB');
   const glabArguments = [...prefix, 'api', '-X', 'GET', 'projects/:fullpath/merge_requests',
     '-f', 'state=opened', '-f', 'scope=created_by_me', '-f', 'per_page=100'];
-  const requests = parsedList(runCommand(program, glabArguments, { workingDir: repo, timeoutMilliseconds: Math.min(8000, remaining() - 1000) }));
-  return { label: 'merge requests', tool: 'glab', requests: requests && requests.map((mergeRequest) =>
-    ({ branch: mergeRequest.source_branch, reference: `MR !${mergeRequest.iid}`, title: mergeRequest.title })) };
+  const listed = runCommand(program, glabArguments, { workingDir: repo, timeoutMilliseconds: Math.min(8000, remaining() - 1000) });
+  return forgeAnswer(listed, 'glab', `glab auth login --hostname ${host}`, 'merge requests', (mergeRequest) =>
+    ({ branch: mergeRequest.source_branch, reference: `MR !${mergeRequest.iid}`, title: mergeRequest.title }));
 }
 
 // Open pull or merge requests of yours (one forge call), plus the current branch's unpushed commits, and the
@@ -626,11 +654,8 @@ function openWork(creation, repo, startedAt) {
   const localOrigin = !originUrl || /^(?:file:|[a-z]:[\\/]|\/|\.{1,2}[\\/]|\\\\)/.test(originUrl);
   const onGitHub = Boolean(creation.repoSlug) || !host.includes('.') || /(^|\.)github\.com$/.test(host);
   let listed = { requests: [] };
-  if (creation.repoSlug || !localOrigin) listed = onGitHub ? listGitHub(creation, repo, remaining) : listGitLab(repo, remaining);
-  if (!listed.requests) {
-    const signIn = listed.tool === 'glab' ? `glab auth login --hostname ${host}` : 'gh auth login';
-    unread = `- open ${listed.label} could not be read with ${listed.tool}: sign in with \`${signIn}\` (or install ${listed.tool}), then retry`;
-  }
+  if (creation.repoSlug || !localOrigin) listed = onGitHub ? listGitHub(creation, repo, remaining) : listGitLab(repo, host, remaining);
+  if (!listed.requests) unread = `- your open ${listed.label} could not be checked: ${listed.cause}`;
   for (const request of listed.requests || []) {
     if (creation.kind === 'pull request' && request.branch === currentBranch) continue;
     items.push(`- ${request.branch} (${request.reference}: ${request.title || ''})`);
@@ -667,8 +692,8 @@ function gate(hookPayload) {
   try { // a creation is recognised: from here on, any failure denies
     return decide(hookPayload, sessionId, creations);
   } catch (error) {
-    return preToolAnswer('deny', `lastmile gate could not check this ${creations[0].kind} (${error.message}), so it was not `
-      + 'created. The user can type lastmile off, or start Claude Code with LASTMILE_GATE=off.');
+    return preToolAnswer('deny', `Not created: lastmile could not check this ${creations[0].kind} (${error.message}). `
+      + 'Stop and tell the user. They can type lastmile off, or start Claude Code with LASTMILE_GATE=off.');
   }
 }
 
@@ -692,9 +717,9 @@ function decide(hookPayload, sessionId, creations) {
     if (agentId) {
       if (String(process.env.LASTMILE_SUBAGENT_CREATE || '').trim().toLowerCase() === 'allow') continue;
       logDecision(sessionId, { decision: 'deny-subagent', repo: where, kind: creation.kind });
-      return preToolAnswer('deny', `lastmile: ${where} has open work:\n${listing}\nSubagents never create a branch, issue or `
-        + 'pull request beside open work, and have no override. Stop, and report to your caller what you would have '
-        + 'created and which open branch it belongs on.');
+      return preToolAnswer('deny', `Not created: ${creation.kind} in ${where}. ${items.length ? 'Work is already open there' : 'Its open work could not be checked'}:\n`
+        + `${listing}\nSubagents cannot create a branch, issue or pull request here, and have no override. Stop, and report `
+        + 'to your caller what you would have created and why.');
     }
     const approval = state.split_ok || {};
     if ((approval.repo === '*' || approval.repo === where) && (state.turn || 0) <= (approval.turn || 0) + 1) {
@@ -704,20 +729,19 @@ function decide(hookPayload, sessionId, creations) {
     }
     if (creation.splitRequested) {
       logDecision(sessionId, { decision: 'ask', repo: where, kind: creation.kind });
-      return preToolAnswer('ask', `lastmile: create a ${creation.kind} in ${where} beside this open work?\n${listing}`);
+      return preToolAnswer('ask', `lastmile: create a ${creation.kind} in ${where} even though this is open?\n${listing}\n`
+        + 'Approve only if you asked for it.');
     }
     updateState(sessionId, (latest) => { latest.last_denied = where; });
     logDecision(sessionId, { decision: 'deny', repo: where, kind: creation.kind });
-    const override = 'To create it anyway: re-send the command prefixed with LASTMILE_SPLIT=1 (PowerShell: $env:LASTMILE_SPLIT=1;) '
-      + 'and the user is asked, or the user types: lastmile split ok';
-    if (!items.length) {
-      return preToolAnswer('deny', `lastmile: this ${creation.kind} in ${where} is not created, because its open work could not `
-        + `be read:\n${listing}\n${override}`);
-    }
-    const firstBranch = items[0].slice(2).split(' (')[0];
-    return preToolAnswer('deny', `lastmile: ${where} already has open work, so this ${creation.kind} is not created:\n${listing}\n`
-      + 'Bundle test: work that documents, tests, enforces or configures what an open branch ships goes on that branch as its '
-      + `own commit, naming its issue (git switch ${firstBranch}). Two lines never earn an issue.\n${override}`);
+    const firstBranch = items.length ? items[0].slice(2).split(' (')[0] : '';
+    const choices = firstBranch
+      ? `put this work on the open branch (git switch ${firstBranch}) as its own commit, or create the ${creation.kind} anyway`
+      : `fix the cause above and try again, or create the ${creation.kind} anyway`;
+    return preToolAnswer('deny', `Not created: ${creation.kind} in ${where}. ${items.length ? 'Work is already open there' : 'Its open work could not be checked'}:\n`
+      + `${listing}\nStop and tell the user, in plain words, what is open and that they can ${choices}. Create it anyway `
+      + 'only after the user says so in their own words: then re-send the same command prefixed with LASTMILE_SPLIT=1 '
+      + '(PowerShell: $env:LASTMILE_SPLIT=1;), and the user confirms at the prompt. The user can also type: lastmile split ok');
   }
   return null;
 }
@@ -799,8 +823,8 @@ function stop(hookPayload) {
   if (!missing.length) return null;
   updateState(sessionId, (latest) => { latest.blocked = [...(latest.blocked || []), currentTurn].slice(-20); });
   logDecision(sessionId, { decision: gateMode() === 'on' ? 'block' : 'remind', missing });
-  const reason = `lastmile: files changed, and these .lastmile.json commands have not succeeded since:\n${missing.map((item) => `- ${item}`).join('\n')}\n`
-    + 'Run them and report what they printed, or say plainly which you did not run and why.';
+  const reason = `Not finished: files changed, and these commands from .lastmile.json have not passed since:\n${missing.map((item) => `- ${item}`).join('\n')}\n`
+    + 'Run them now and report what they printed. If one cannot run here, tell the user which one and why.';
   return gateMode() === 'on' ? { decision: 'block', reason } : { systemMessage: reason };
 }
 
@@ -869,8 +893,8 @@ function session(hookPayload) {
   const core = skillCore();
   const repo = repoRoot(String(hookPayload.cwd || ''));
   const proposal = repo && !initRefusal(repo)
-    ? `lastmile: ${repo} has no .lastmile.json, so nothing checks that tests ran before a turn ends. Type \`lastmile init\` to `
-      + 'see the file it would write; nothing is written until you confirm.' : '';
+    ? `lastmile: ${repo} has no .lastmile.json yet, so nothing checks that tests ran before a turn ends. Type lastmile init `
+      + 'to see the file it would write; nothing is written until you confirm.' : '';
   if (!core && !proposal) return null;
   const response = { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: [core, proposal].filter(Boolean).join('\n\n') } };
   if (proposal) response.systemMessage = proposal;
@@ -883,18 +907,22 @@ function subagent(hookPayload) {
   return { hookSpecificOutput: { hookEventName: 'SubagentStart', additionalContext: core } };
 }
 
+function clockTime() {
+  return new Date().toTimeString().slice(0, 8);
+}
+
 function statusReport(sessionId) {
   const state = loadState(sessionId);
-  const lines = [`lastmile: turn ${state.turn || 0}, LASTMILE_GATE=${gateMode()}${state.off ? ', off for this session' : ''}`];
+  const lines = [`lastmile is ${state.off || gateMode() === 'off' ? 'OFF' : 'ON'} for this session${gateMode() === 'remind' ? ' (remind only: nothing is blocked)' : ''}.`];
   for (const [repo, entry] of Object.entries(state.repos || {})) {
     const commands = configuredCommands(repo);
     if (!Array.isArray(commands)) continue;
     const currentPrint = fingerprint(repo);
     const stale = commands.filter((command) => (entry.runs || {})[command] !== currentPrint);
-    lines.push(`${repo}: ${stale.length ? `not run since the last change: ${stale.join(', ')}` : 'every configured command ran at the current tree'}`);
+    lines.push(`${repo}: ${stale.length ? `not run since the last change: ${stale.join(', ')}` : 'every .lastmile.json command has passed since the last change'}`);
   }
-  if (state.split_ok) lines.push(`split approved for the next creation in ${state.split_ok.repo}`);
-  lines.push(`state and decision log: ${pathTools.join(stateDir(), 'sessions')}`);
+  if (state.split_ok) lines.push(`Approved by you at ${state.split_ok.clock}: the next new branch, issue or pull request in ${state.split_ok.repo}.`);
+  lines.push(`Decision log: ${pathTools.join(stateDir(), 'sessions')}`);
   return lines.join('\n');
 }
 
@@ -902,31 +930,61 @@ function statusReport(sessionId) {
 function previewInit(hookPayload, sessionId) {
   const repo = repoRoot(String(hookPayload.cwd || ''));
   const refusal = initRefusal(repo);
-  if (refusal) return `lastmile init: nothing to write, because ${refusal}.`;
+  if (refusal) return `Nothing to write: ${refusal}.`;
   const setup = detectTestSetup(repo);
   const plan = { repo, path: pathTools.join(repo, '.lastmile.json'), content: JSON.stringify({ test: setup.commands, artifact: [] }, null, 2) + '\n' };
   updateState(sessionId, (latest) => { latest.pending_init = plan; });
-  return `lastmile init (preview; nothing is written yet)\nDetected: ${setup.evidence}, so test: ${JSON.stringify(setup.commands)}.\n`
-    + `It would create ${plan.path} containing:\n${plan.content}The artifact list is empty: what your users receive is yours to name.\n`
+  return `Nothing written yet. This is what lastmile init confirm would create:\n${plan.path}\n${plan.content}`
+    + `(test: found from ${setup.evidence}. The artifact list is empty: what your users receive is yours to name.)\n`
     + 'To write exactly this, type: lastmile init confirm';
 }
 
 // Step two, `lastmile init confirm`: write the previewed plan, never over an existing file, then read it back.
 function confirmInit(hookPayload, sessionId) {
   const repo = repoRoot(String(hookPayload.cwd || ''));
-  const plan = loadState(sessionId).pending_init;
-  if (!plan || plan.repo !== repo) return 'lastmile init: nothing to confirm here; type lastmile init first to see what it would write.';
+  const state = loadState(sessionId);
+  const plan = state.pending_init;
+  const earlier = state.init_written || {};
+  if (!plan && earlier.repo === repo) return `Already written at ${earlier.clock}: ${earlier.path}. Nothing changed.`;
+  if (!plan || plan.repo !== repo) return 'Nothing written: there is no preview for this repository. Type lastmile init first to see what it would write.';
   const refusal = initRefusal(repo);
-  if (refusal) return `lastmile init: nothing written, because ${refusal}.`;
+  if (refusal) return `Nothing written: ${refusal}.`;
   fileSystem.writeFileSync(plan.path, plan.content, { flag: 'wx' });
   const written = fileSystem.readFileSync(plan.path, 'utf8');
   const treePrint = fingerprint(repo);
   updateState(sessionId, (latest) => {
     delete latest.pending_init;
+    latest.init_written = { repo, path: plan.path, clock: clockTime() };
     latest.repos = { ...(latest.repos || {}), [repo]: { prior: treePrint, runs: {} } };
   });
-  return `lastmile init: wrote ${plan.path}:\n${written}Add the command that builds or runs what users receive to "artifact", `
+  return `Written: ${plan.path}\n${written}Next: add the command that builds or runs what your users receive to "artifact", `
     + 'and commit the file with your next change.';
+}
+
+const SPLIT_REPEAT_MILLISECONDS = 60000; // a second `lastmile split ok` this soon is a resend, not a second approval
+
+// `lastmile off`, `lastmile reset` and `lastmile split ok`; a repeat changes nothing and says since when.
+function switchCommand(commandWord, sessionId) {
+  const state = loadState(sessionId);
+  if (commandWord === 'off') {
+    if (state.off) return `lastmile was already OFF, since ${state.off_at}. Nothing changed.`;
+    updateState(sessionId, (latest) => { latest.off = true; latest.off_at = clockTime(); });
+    return 'lastmile is OFF for this session.\nType lastmile reset to turn it back on.';
+  }
+  if (commandWord === 'reset') {
+    updateState(sessionId, (latest) => { for (const key of Object.keys(latest)) delete latest[key]; });
+    return `lastmile is ON${state.off ? ' again' : ''}. This session's lastmile state is cleared.`;
+  }
+  const recent = state.split_granted && Date.now() - state.split_granted.epoch < SPLIT_REPEAT_MILLISECONDS;
+  if (state.split_ok || recent) {
+    const grant = state.split_ok || state.split_granted;
+    return `Already approved at ${grant.clock}${state.split_ok ? '' : ' and used'}. Nothing changed: a repeat within a minute does not `
+      + 'allow a second creation.';
+  }
+  const grant = { repo: state.last_denied || '*', turn: state.turn || 0, clock: clockTime(), epoch: Date.now() };
+  updateState(sessionId, (latest) => { latest.split_ok = grant; latest.split_granted = grant; });
+  const where = grant.repo === '*' ? 'any repository' : grant.repo;
+  return `Approved: the next new branch, issue or pull request in ${where} will be let through, once.`;
 }
 
 function prompt(hookPayload) {
@@ -953,21 +1011,14 @@ function prompt(hookPayload) {
     return null;
   }
   const commandWord = typed[1].toLowerCase().split(/\s+/).join(' ');
-  let message;
-  if (commandWord === 'status') message = statusReport(sessionId);
-  else if (commandWord === 'init') message = previewInit(hookPayload, sessionId);
-  else if (commandWord === 'init confirm') message = confirmInit(hookPayload, sessionId);
-  else if (commandWord === 'reset') {
-    updateState(sessionId, (latest) => { for (const key of Object.keys(latest)) delete latest[key]; });
-    message = "lastmile: this session's state is cleared and the hooks are on.";
-  } else if (commandWord === 'off') {
-    updateState(sessionId, (latest) => { latest.off = true; });
-    message = 'lastmile: the hooks are off for this session; lastmile reset switches them back on.';
-  } else {
-    const state = updateState(sessionId, (latest) => { latest.split_ok = { repo: latest.last_denied || '*', turn: latest.turn || 0 }; });
-    message = `lastmile: the next branch, issue or pull request in ${state.split_ok.repo} is approved by you.`;
-  }
+  let outcome;
+  if (commandWord === 'status') outcome = statusReport(sessionId);
+  else if (commandWord === 'init') outcome = previewInit(hookPayload, sessionId);
+  else if (commandWord === 'init confirm') outcome = confirmInit(hookPayload, sessionId);
+  else outcome = switchCommand(commandWord, sessionId);
   logDecision(sessionId, { decision: `user-${commandWord.replace(' ', '-')}` });
+  // Claude Code shows a UserPromptSubmit block under its own "blocked by hook" label; this text says what happened.
+  const message = `lastmile ${commandWord} (${clockTime()}): ${outcome}\nHandled by lastmile; nothing was sent to Claude.`;
   return { decision: 'block', reason: message, hookSpecificOutput: { hookEventName: 'UserPromptSubmit', suppressOriginalPrompt: true } };
 }
 
@@ -1009,7 +1060,7 @@ function main(roleName) {
       const hookPayload = readPayload();
       response = hookPayload && typeof hookPayload === 'object' ? role(hookPayload) : null;
     } catch (error) { // before a creation is recognised, every failure lets the call through
-      response = { systemMessage: `lastmile ${roleName} hook let the call through: ${error.message}` };
+      response = { systemMessage: `lastmile could not run its ${roleName} check, so this went ahead unchecked: ${error.message}` };
     }
   }
   if (response) fileSystem.writeSync(1, JSON.stringify(response));

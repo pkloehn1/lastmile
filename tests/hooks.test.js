@@ -270,31 +270,37 @@ test('GitLab: your open merge requests are open work, read with one glab call; G
   setGlab([]);
 });
 
-test('an unreadable forge denies the creation, with the sign-in line, and both overrides pass', () => {
+test('an unreadable forge denies the creation, naming the real cause and its fix, and both overrides pass', () => {
   const gitlab = pathTools.join(scratch, 'gitlab-remote');
   const github = makeRepo('github-unread');
   const missingTool = pathTools.join(scratch, 'no-such-forge-cli');
-  const failures = [
-    ['not signed in', { error: 'none of the git remotes configured for this repository point to a known GitLab host. Please use `glab auth login`\n' }],
-    ['an HTTP error', { error: 'HTTP 500: Internal Server Error\n' }],
-    ['non-JSON output', { text: 'not json' }],
-  ];
+  const reasonFor = (repo, session) => {
+    const denial = lastmile.gate({ session_id: session, tool_name: 'Bash', tool_input: { command: 'git switch -c x' }, cwd: repo });
+    assert.equal(outcome(denial), 'deny', session);
+    return denial.hookSpecificOutput.permissionDecisionReason;
+  };
   for (const [forge, repo, setAnswer, signIn, variable, fakeScript] of [
     ['glab', gitlab, setGlab, 'glab auth login --hostname gitlab.example.invalid', 'LASTMILE_GLAB', fakeGlab],
     ['gh', github, setGh, 'gh auth login', 'LASTMILE_GH', fakeGh]]) {
-    for (const [failure, answer] of failures) {
-      setAnswer(answer);
-      const denial = lastmile.gate({ session_id: `unread-${forge}`, tool_name: 'Bash', tool_input: { command: 'git switch -c x' }, cwd: repo });
-      assert.equal(outcome(denial), 'deny', `${forge}: ${failure}`);
-      assert.ok(denial.hookSpecificOutput.permissionDecisionReason.includes(`could not be read with ${forge}: sign in with \`${signIn}\``), `${forge}: ${failure}`);
-    }
+    setAnswer({ error: `none of the git remotes configured for this repository point to a known host. Please use \`${forge} auth login\`\n` });
+    const unsigned = reasonFor(repo, `unsigned-${forge}`);
+    assert.ok(unsigned.startsWith('Not created:'), 'the outcome comes first');
+    assert.ok(unsigned.includes(`${forge} is not signed in: "none of the git remotes`) && unsigned.includes(`Sign in with \`${signIn}\``), `${forge}: not signed in`);
+    setAnswer({ error: 'HTTP 500: Internal Server Error\nmore detail\n' });
+    assert.ok(reasonFor(repo, `http-${forge}`).includes(`${forge} failed: "HTTP 500: Internal Server Error". Fix what it reports`), `${forge}: HTTP error, first line only`);
+    setAnswer({ error: 'HTTP 401: token glpat-abcdefghijklmnopqrst was rejected\n' });
+    const tokenReason = reasonFor(repo, `token-${forge}`);
+    assert.ok(!tokenReason.includes('glpat-abcdefghijklmnopqrst') && tokenReason.includes('[hidden]'), `${forge}: a token in the error is never shown`);
+    setAnswer({ text: 'not json' });
+    assert.ok(reasonFor(repo, `text-${forge}`).includes(`${forge} answered with something lastmile could not read`), `${forge}: non-JSON`);
     process.env[variable] = missingTool;
-    assert.equal(gateOn('git switch -c x', repo), 'deny', `${forge}: missing binary`);
+    const missing = reasonFor(repo, `missing-${forge}`);
+    assert.ok(missing.includes(`${forge} was not found`) && missing.includes('opened before the install') && !missing.includes('Sign in'), `${forge}: missing binary`);
     process.env[variable] = fakeScript;
     setAnswer({ sleep: 30000 });
     const started = Date.now();
     const slow = runHook('gate', { session_id: `slow-${forge}`, tool_name: 'Bash', tool_input: { command: 'git switch -c x' }, cwd: repo }, { LASTMILE_DEADLINE_MS: '3000' });
-    assert.ok(Date.now() - started < 9000 && slow.stdout.includes(signIn), `${forge}: a hanging read is cut at the deadline and denies`);
+    assert.ok(Date.now() - started < 9000 && slow.stdout.includes(`${forge} did not answer in time`), `${forge}: a hanging read is cut at the deadline and denies`);
     setAnswer(null);
     assert.equal(gateOn('LASTMILE_SPLIT=1 git switch -c x', repo), 'ask', `${forge}: the re-sent command asks the user`);
     lastmile.gate({ session_id: `over-${forge}`, tool_name: 'Bash', tool_input: { command: 'git switch -c x' }, cwd: repo });
@@ -386,13 +392,13 @@ test('a hanging gh is cut at the deadline, and four creations share one gh call'
   const slow = runHook('gate', { session_id: 'slow', tool_name: 'Bash', tool_input: { command: 'gh issue create -t x' }, cwd: ahead }, { LASTMILE_DEADLINE_MS: '3000' });
   assert.ok(Date.now() - started < 9000, 'answered inside the deadline');
   assert.match(slow.stdout, /deny/);
-  assert.match(slow.stdout, /could not be read with gh/);
+  assert.match(slow.stdout, /could not be checked: gh did not answer in time/);
   const fresh = makeRepo('fresh');
   started = Date.now();
   takeCalls(fakeGh);
   const many = runHook('gate', { session_id: 'slow', tool_name: 'Bash', tool_input: { command: 'git switch -c a && git switch -c b && git switch -c c && git switch -c d' }, cwd: fresh }, { LASTMILE_DEADLINE_MS: '3000' });
   assert.ok(Date.now() - started < 9000, 'four creations answered inside one deadline');
-  assert.match(many.stdout, /could not be read with gh/, 'an unread forge denies');
+  assert.match(many.stdout, /could not be checked: gh did not answer in time/, 'an unread forge denies');
   assert.equal(takeCalls(fakeGh).length, 1, 'one gh call for four creations');
   setGh([]);
 });
@@ -509,17 +515,17 @@ test('installer: proposes at session start, previews on lastmile init, writes on
   const started = lastmile.session({ cwd: dotnet, source: 'startup' });
   assert.match(started.systemMessage, /lastmile init/);
   assert.ok(!fileSystem.existsSync(configFile), 'session start writes nothing');
-  assert.match(lastmile.prompt({ session_id: 'init', prompt: 'lastmile init confirm', cwd: dotnet }).reason, /type lastmile init first/);
+  assert.match(lastmile.prompt({ session_id: 'init', prompt: 'lastmile init confirm', cwd: dotnet }).reason, /Type lastmile init first/);
   const preview = lastmile.prompt({ session_id: 'init', prompt: 'lastmile init', cwd: dotnet });
   assert.equal(outcome(preview), 'block');
   assert.ok(preview.reason.includes(configFile) && preview.reason.includes('Tool.sln') && preview.reason.includes('"artifact": []'), 'the preview shows the path, the evidence and the content');
   assert.match(preview.reason, /lastmile init confirm/);
   assert.ok(!fileSystem.existsSync(configFile), 'the preview writes nothing');
   const written = lastmile.prompt({ session_id: 'init', prompt: 'Lastmile init confirm.', cwd: dotnet });
-  assert.match(written.reason, /wrote/);
+  assert.match(written.reason, /^lastmile init confirm \(\d\d:\d\d:\d\d\): Written: /);
   assert.deepEqual(JSON.parse(fileSystem.readFileSync(configFile, 'utf8')), { test: ['dotnet test'], artifact: [] });
   assert.match(gitIn(dotnet, 'status', '--porcelain'), /\?\? \.lastmile\.json/, 'left untracked for the user to commit');
-  assert.match(lastmile.prompt({ session_id: 'init', prompt: 'lastmile init confirm', cwd: dotnet }).reason, /nothing to confirm/, 'one preview, one write');
+  assert.match(lastmile.prompt({ session_id: 'init', prompt: 'lastmile init confirm', cwd: dotnet }).reason, /Already written at \d\d:\d\d:\d\d.*Nothing changed/, 'one preview, one write; a repeat says so');
   fileSystem.writeFileSync(configFile, '{"test":["mine"]}');
   assert.match(lastmile.prompt({ session_id: 'init', prompt: 'lastmile init', cwd: dotnet }).reason, /never overwritten/);
   const other = makeRepo('confirm-race');
@@ -580,6 +586,26 @@ test('user commands are matched as the whole prompt only', () => {
   assert.equal(lastmile.prompt({ session_id: 'cmd', prompt: 'then type lastmile split ok' }), null);
   lastmile.prompt({ session_id: 'cmd', prompt: 'lastmile reset' });
   assert.deepEqual(lastmile.loadState('cmd'), {});
+});
+
+test('each typed-command answer echoes the command and the time, leads with the outcome, and a repeat is harmless', () => {
+  const answer = (promptText) => lastmile.prompt({ session_id: 'echo', prompt: promptText, cwd: busy }).reason;
+  const handled = 'Handled by lastmile; nothing was sent to Claude.';
+  const off = answer('lastmile off');
+  assert.match(off, /^lastmile off \(\d\d:\d\d:\d\d\): lastmile is OFF for this session\.\n/);
+  assert.ok(off.endsWith(handled));
+  assert.match(answer('lastmile off'), /^lastmile off \(\d\d:\d\d:\d\d\): lastmile was already OFF, since \d\d:\d\d:\d\d\. Nothing changed\./);
+  assert.match(answer('lastmile status'), /^lastmile status \(\d\d:\d\d:\d\d\): lastmile is OFF for this session\./);
+  assert.match(answer('lastmile reset'), /^lastmile reset \(\d\d:\d\d:\d\d\): lastmile is ON again\./);
+  assert.match(answer('lastmile status'), /^lastmile status \(\d\d:\d\d:\d\d\): lastmile is ON for this session\./);
+  setGh(OPEN_PULL_REQUEST);
+  gateOn('git switch -c first', busy, 'Bash', { session_id: 'echo' });
+  assert.match(answer('lastmile split ok'), /: Approved: the next new branch, issue or pull request in .* will be let through, once\./);
+  assert.match(answer('lastmile split ok'), /: Already approved at \d\d:\d\d:\d\d\. Nothing changed/, 'a resend while unused grants nothing more');
+  assert.equal(gateOn('git switch -c first', busy, 'Bash', { session_id: 'echo' }), 'silent', 'the one approval is used');
+  assert.match(answer('lastmile split ok'), /Already approved at \d\d:\d\d:\d\d and used\. Nothing changed/, 'a resend after use within a minute grants nothing');
+  assert.equal(gateOn('git switch -c second', busy, 'Bash', { session_id: 'echo' }), 'deny', 'so a second creation is still denied');
+  assert.match(answer('lastmile init'), /^lastmile init \(\d\d:\d\d:\d\d\): Nothing (?:written yet|to write)/);
 });
 
 test('twenty concurrent writers lose no update and leave no staging file', async () => {
