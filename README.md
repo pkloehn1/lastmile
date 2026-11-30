@@ -432,10 +432,21 @@ lastmile depends on nothing from ECC, and they coexist:
 
 | ECC | What lastmile does | What you do |
 |---|---|---|
-| `/pr`, `/prp-pr` (push, then `gh pr create`) | A pull request for the current branch passes. One beside another open pull request of yours is denied. | Type `/lastmile:split` when that is meant |
-| `/prp-implement` (`git checkout -b feat/<plan>` from main) | Passes, unless you have open pull requests or unpushed commits on the current branch | The same |
-| `/santa-loop`, `/loop-start` (push, PR) | The same rules | The same |
-| `/orchestrate-worktrees` | Its Node script creates the worker branches itself, which the gate never sees. Workers run as separate sessions under the main-session rule. | Nothing; set `LASTMILE_SUBAGENT_CREATE=allow` only if Agent-tool subagents must branch |
+| `/pr`, `/prp-pr` (`git push -u origin HEAD`, then `gh pr create`) | A pull request for the current branch passes. One beside another open pull request of yours is denied. | Type `/lastmile:split` when that is meant |
+| `/prp-implement` (on a clean main, `git checkout -b feat/{plan-name}`) | Passes, unless you have open pull requests or unpushed commits on the current branch | The same |
+| `/santa-loop` (`git push -u origin HEAD` once both reviewers pass) | Nothing to check: a push creates no branch, issue or pull request | Nothing |
+| `/loop-start` | Nothing to check: it prints the commands that start a loop and creates nothing itself. A creation inside the loop meets the rules above. | The same as above |
+| `scripts/orchestrate-worktrees.js` (run by `/multi-workflow`, or `npm run orchestrate:tmux`) | Its Node code runs `git worktree add -b` itself, which the gate never sees. Each worker runs the plan's own launcher command in a tmux pane. When that command starts Claude Code, the worker is a separate session under the main-session rule. | Nothing; set `LASTMILE_SUBAGENT_CREATE=allow` only if Agent-tool subagents must branch |
+
+The commands in this table were read from ECC 2.2.3, at these places:
+- `commands/pr.md` and `commands/prp-pr.md`, lines 88 and 137;
+- `commands/prp-implement.md`, line 85;
+- `commands/santa-loop.md`, line 175;
+- `commands/loop-start.md`;
+- `commands/multi-workflow.md`, line 115;
+- `scripts/lib/tmux-worktree-orchestrator.js`, lines 213 to 240 and 232.
+
+No test runs ECC itself.
 | `/plan`, `/prp-*` writing `.claude/plans`, `.claude/PRPs`, `.claude/prds` | Left out of the fingerprint, so they never make evidence stale | Nothing |
 | ECC's `Stop` hooks (hookify, plan canvas, session summary) | Blocks at most once a turn, with a short, self-contained reason. When another hook has already continued the turn (`stop_hook_active`), it does nothing. | Nothing |
 | ECC's `block-no-verify` | Not duplicated | Nothing |
@@ -475,6 +486,20 @@ Ways round that remain, so you can watch for them:
 - **Once per turn:** after one block, the turn may end without the runs.
 - **Subagents' turns are not checked on their own:** a subagent's unverified
   edit is caught when the main turn ends, not when the subagent reports.
+
+Not verified yet, by any test or live session:
+
+- **How the permission prompt lays out lastmile's question.** The tests check
+  the text lastmile sends. Nobody has yet seen the dialog keep its blank lines
+  and indents, because it vanishes once it is answered.
+- **The deny in `bypassPermissions` and `dontAsk` modes,** in a real session.
+  The tests send those modes in a payload; a live session has not run in them.
+- **A model trying `/lastmile:off`, `split` or `init-confirm` itself,** in a
+  real session. The tests deny a Skill call for them. The name of the field
+  the gate reads, `skill`, comes from the Skill tool's own definition, not
+  from the hooks documentation.
+- **macOS.** CI runs on Linux and Windows, and the live sessions ran on
+  Windows.
 
 ## What it does
 
