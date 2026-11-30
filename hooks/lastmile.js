@@ -197,6 +197,8 @@ const WRAPPERS = new Set(['sudo', 'env', 'command', 'builtin', 'exec', 'nice', '
 const CHANGE_DIR = new Set(['cd', 'pushd', 'chdir', 'set-location', 'sl', 'push-location']);
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'pwsh', 'powershell', 'cmd']);
 const FORGE_TOOLS = new Set(['git', 'gh', 'glab']);
+// Bash words that open a compound command; the command after them is a stage of its own.
+const RESERVED_WORDS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', '{', '}', '!']);
 const PRECHECK_TOOL = /(?:^|[\s;&|(`'"$=])(?:[^\s;&|'"]*[\\/])?(?:git|gh|glab)(?:\.exe)?(?=[\s'"])/i;
 const PRECHECK_VERB = /\b(?:switch|checkout|branch|worktree|stash|create|develop|api)\b/;
 const MCP_CREATE = /^mcp__.+__(create_issue|issue_write|create_branch|create_pull_request\w*|create_merge_request)$/;
@@ -204,9 +206,12 @@ const MCP_CREATE = /^mcp__.+__(create_issue|issue_write|create_branch|create_pul
 class ParseFailure extends Error {}
 
 // Words and separators. Handles single, double and ANSI-C quotes, backslash and backtick escapes,
-// here-documents (bodies dropped), PowerShell here-strings, comments and redirections (dropped).
+// here-documents (bodies dropped), PowerShell here-strings and block comments, comments, arithmetic
+// and redirections (dropped). Command substitutions inside double quotes are kept in
+// tokens.substitutions for splitStages to read as commands of their own.
 function tokenize(commandText, powershell) {
   const tokens = [];
+  tokens.substitutions = [];
   let word = '';
   let inWord = false;
   let position = 0;
@@ -225,6 +230,15 @@ function tokenize(commandText, powershell) {
       word = commandText.slice(position + 3, closing);
       inWord = true;
       position = closing + 3;
+    } else if (powershell && pair === '<#') {
+      const closing = commandText.indexOf('#>', position + 2);
+      position = closing < 0 ? commandText.length : closing + 2;
+    } else if (!powershell && commandText.startsWith('$((', position)) {
+      const closing = commandText.indexOf('))', position + 3);
+      if (closing < 0) throw new ParseFailure('unterminated arithmetic');
+      word += '0';
+      inWord = true;
+      position = closing + 2;
     } else if (char === ' ' || char === '\t' || char === '\r') {
       finishWord();
       position += 1;
@@ -239,11 +253,11 @@ function tokenize(commandText, powershell) {
       finishWord();
       tokens.push({ separator: pair });
       position += 2;
-    } else if (char === ';' || char === '|' || char === '&' || char === '(' || char === ')' || (char === '`' && !powershell)) {
+    } else if (';|&()'.includes(char) || (char === '`' && !powershell) || (powershell && (char === '{' || char === '}'))) {
       finishWord();
       tokens.push({ separator: char });
       position += 1;
-    } else if (char === '<' && commandText[position + 1] === '<' && !powershell) {
+    } else if (char === '<' && commandText[position + 1] === '<' && commandText[position + 2] !== '<' && !powershell) {
       finishWord();
       const heredoc = /^<<-?\s*(['"]?)([\w.-]+)\1/.exec(commandText.slice(position));
       if (!heredoc) throw new ParseFailure('unreadable here-document');
@@ -254,12 +268,12 @@ function tokenize(commandText, powershell) {
       if (inWord) finishWord();
       word = '';
       position += 1;
-      while ('>&|'.includes(commandText[position] || 'x')) position += 1;
+      while ('<>&|'.includes(commandText[position] || 'x')) position += 1; // also the here-string `<<<`
       while (commandText[position] === ' ' || commandText[position] === '\t') position += 1;
-      const target = readWord(commandText, position, powershell); // the redirect target is dropped
+      const target = readWord(commandText, position, powershell, tokens.substitutions); // the redirect target is dropped
       position = target.end;
     } else {
-      const piece = readPiece(commandText, position, powershell);
+      const piece = readPiece(commandText, position, powershell, tokens.substitutions);
       word += piece.text;
       inWord = true;
       position = piece.end;
@@ -282,11 +296,11 @@ function skipHeredocBody(commandText, position, heredoc) {
   throw new ParseFailure('unterminated here-document');
 }
 
-function readWord(commandText, start, powershell) {
+function readWord(commandText, start, powershell, substitutions) {
   let position = start;
   let text = '';
   while (position < commandText.length && !/[\s;&|()<>]/.test(commandText[position])) {
-    const piece = readPiece(commandText, position, powershell);
+    const piece = readPiece(commandText, position, powershell, substitutions);
     text += piece.text;
     position = piece.end;
   }
@@ -294,7 +308,7 @@ function readWord(commandText, start, powershell) {
 }
 
 // One quoted string, one escaped character, or one plain character.
-function readPiece(commandText, position, powershell) {
+function readPiece(commandText, position, powershell, substitutions) {
   const char = commandText[position];
   const escapeChar = powershell ? '`' : '\\';
   if (char === "'" || (char === '$' && commandText[position + 1] === "'" && !powershell)) {
@@ -331,6 +345,11 @@ function readPiece(commandText, position, powershell) {
       } else if (current === '"' && powershell && commandText[cursor + 1] === '"') {
         text += '"';
         cursor += 2;
+      } else if (!powershell && (commandText.startsWith('$(', cursor) || current === '`')) {
+        const inner = substitutionEnd(commandText, cursor);
+        substitutions.push(commandText.slice(inner.start, inner.end));
+        text += commandText.slice(cursor, inner.close);
+        cursor = inner.close;
       } else if (current === '"') {
         return { text, end: cursor + 1 };
       } else {
@@ -343,6 +362,21 @@ function readPiece(commandText, position, powershell) {
     return { text: commandText[position + 1] === '\n' ? '' : commandText[position + 1], end: position + 2 };
   }
   return { text: char, end: position + 1 };
+}
+
+// The body of a `$(...)` (nesting counted) or `` `...` `` starting at `start`, and where it closes.
+function substitutionEnd(commandText, start) {
+  if (commandText[start] === '`') {
+    const closing = commandText.indexOf('`', start + 1);
+    if (closing < 0) throw new ParseFailure('unterminated backtick');
+    return { start: start + 1, end: closing, close: closing + 1 };
+  }
+  let depth = 0;
+  for (let cursor = start + 1; cursor < commandText.length; cursor += 1) {
+    if (commandText[cursor] === '(') depth += 1;
+    if (commandText[cursor] === ')' && --depth === 0) return { start: start + 2, end: cursor, close: cursor + 1 };
+  }
+  throw new ParseFailure('unterminated command substitution');
 }
 
 function programName(word) {
@@ -365,13 +399,15 @@ function splitStages(commandText, workingDir, powershell, depth = 0) {
   let before = '';
   let directory = workingDir;
   let environment = {};
-  const tokens = [...tokenize(commandText, powershell), { separator: '' }];
+  const tokenized = tokenize(commandText, powershell);
+  const tokens = [...tokenized, { separator: '' }];
   for (const token of tokens) {
     if (token.word !== undefined) {
       current.push(token.word);
       continue;
     }
     let words = current;
+    while (words.length && !powershell && RESERVED_WORDS.has(words[0])) words = words.slice(1);
     while (words.length && /^(?:\$env:)?[A-Za-z_]\w*=/i.test(words[0])) {
       const assignment = words.shift();
       const equals = assignment.indexOf('=');
@@ -396,6 +432,9 @@ function splitStages(commandText, workingDir, powershell, depth = 0) {
     }
     current = [];
     before = token.separator;
+  }
+  for (const substitution of depth < 3 ? tokenized.substitutions : []) {
+    stages.push(...splitStages(substitution, directory, powershell, depth + 1));
   }
   return stages;
 }
@@ -438,7 +477,13 @@ function createdBranch(subcommand, subArguments) {
   return '';
 }
 
+// A merge request is a pull request here: the same rules apply to both, including the current-branch exemption.
 function creationsIn(stage) {
+  const splitRequested = 'LASTMILE_SPLIT' in stage.environment;
+  return creationsOf(stage).map((creation) => ({ ...creation, splitRequested }));
+}
+
+function creationsOf(stage) {
   const words = stage.words;
   const name = programName(words[0]);
   if (name === 'git') {
@@ -459,7 +504,7 @@ function creationsIn(stage) {
   const plainWords = words.slice(1).filter((word) => !word.startsWith('-')).map((word) => word.toLowerCase());
   const leading = plainWords.slice(0, 2).join(' ');
   if (name === 'glab' && (leading === 'issue create' || leading === 'mr create')) {
-    return [{ kind: leading === 'issue create' ? 'issue' : 'merge request', directory: stage.directory, repoSlug: '', branchName: '?' }];
+    return [{ kind: leading === 'issue create' ? 'issue' : 'pull request', directory: stage.directory, repoSlug: '', branchName: '?' }];
   }
   if (name !== 'gh') return [];
   const ghKinds = { 'issue create': 'issue', 'pr create': 'pull request', 'issue develop': 'branch' };
@@ -472,8 +517,9 @@ function creationsIn(stage) {
     if (posts && endpoint) {
       return [{ kind: { issues: 'issue', pulls: 'pull request' }[endpoint[1]] || 'branch', directory: stage.directory, repoSlug, branchName: '?' }];
     }
-    if (/\bgraphql\b/.test(joined) && /\bcreate(?:Issue|PullRequest|Ref)\b/.test(joined)) {
-      return [{ kind: 'issue', directory: stage.directory, repoSlug, branchName: '?' }];
+    const mutation = /\bgraphql\b/.test(joined) && /\bcreate(Issue|PullRequest|Ref)\b/.exec(joined);
+    if (mutation) {
+      return [{ kind: { Issue: 'issue', PullRequest: 'pull request' }[mutation[1]] || 'branch', directory: stage.directory, repoSlug, branchName: '?' }];
     }
   }
   return [];
@@ -488,7 +534,8 @@ function recognise(hookPayload) {
   if (mcpMatch) {
     if (mcpMatch[1] === 'issue_write' && String(toolInput.method || 'create').toLowerCase() !== 'create') return [];
     const repoSlug = toolInput.owner && toolInput.repo ? `${toolInput.owner}/${toolInput.repo}` : '';
-    return [{ kind: mcpMatch[1] === 'create_branch' ? 'branch' : 'issue', directory: cwd, repoSlug, branchName: '?' }];
+    const kind = { create_branch: 'branch', create_issue: 'issue', issue_write: 'issue' }[mcpMatch[1]] || 'pull request';
+    return [{ kind, directory: cwd, repoSlug, branchName: '?', splitRequested: false }];
   }
   const commandText = toolName === 'Bash' || toolName === 'PowerShell' ? String(toolInput.command || '') : '';
   if (!PRECHECK_TOOL.test(commandText) || !PRECHECK_VERB.test(commandText)) return [];
@@ -533,11 +580,17 @@ function openWork(creation, repo, startedAt) {
   const originUrl = repo ? git(repo, ['remote', 'get-url', 'origin'], remaining()).output.trim().toLowerCase() : '';
   const sameRepo = !creation.repoSlug || originUrl.includes(creation.repoSlug.toLowerCase().replace(/\.git$/, ''));
   const defaultRef = repo ? git(repo, ['symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD'], remaining()).output.trim() : '';
-  const defaultBranch = defaultRef.split('/').slice(1).join('/') || 'main';
+  const hasLocal = (branch) => git(repo, ['rev-parse', '-q', '--verify', `refs/heads/${branch}`], remaining()).status === 0;
+  const defaultBranch = defaultRef.split('/').slice(1).join('/') || (repo && !hasLocal('main') && hasLocal('master') ? 'master' : 'main');
   if (sameRepo && currentBranch && creation.kind !== 'pull request' && currentBranch !== defaultBranch) {
+    // Unpushed: past its upstream; with no upstream, on no remote branch; with no remote, not on the default branch.
     const hasUpstream = git(repo, ['rev-parse', '-q', '--verify', '@{upstream}'], remaining()).status === 0;
-    const baseRef = hasUpstream ? '@{upstream}' : defaultRef;
-    const ahead = baseRef ? Number(git(repo, ['rev-list', '--count', `${baseRef}..HEAD`], remaining()).output.trim()) : 0;
+    const hasRemote = git(repo, ['remote'], remaining()).output.trim() !== '';
+    let range = [];
+    if (hasUpstream) range = ['@{upstream}..HEAD'];
+    else if (hasRemote) range = ['HEAD', '--not', '--remotes'];
+    else if (hasLocal(defaultBranch)) range = [`${defaultBranch}..HEAD`];
+    const ahead = range.length ? Number(git(repo, ['rev-list', '--count', ...range], remaining()).output.trim()) : 0;
     if (ahead > 0 && !items.some((item) => item.startsWith(`- ${currentBranch} (`))) {
       items.push(`- ${currentBranch} (current branch, ${ahead} unpushed commit${ahead === 1 ? '' : 's'})`);
     }
@@ -592,7 +645,7 @@ function decide(hookPayload, sessionId, creations) {
       logDecision(sessionId, { decision: 'allow-split-ok', repo: where, kind: creation.kind });
       continue;
     }
-    if (stagesOrEmpty(hookPayload).some((stage) => 'LASTMILE_SPLIT' in stage.environment)) {
+    if (creation.splitRequested) {
       logDecision(sessionId, { decision: 'ask', repo: where, kind: creation.kind });
       return preToolAnswer('ask', `lastmile: create a ${creation.kind} in ${where} beside this open work?\n${listing}`);
     }
@@ -601,20 +654,11 @@ function decide(hookPayload, sessionId, creations) {
     const firstBranch = items[0].slice(2).split(' (')[0];
     return preToolAnswer('deny', `lastmile: ${where} already has open work, so this ${creation.kind} is not created:\n${listing}\n`
       + 'Bundle test: work that documents, tests, enforces or configures what an open branch ships goes on that branch as its '
-      + `own commit with its own Closes #N (git switch ${firstBranch}). Two lines never earn an issue.\nTo create it anyway: `
+      + `own commit, naming its issue (git switch ${firstBranch}). Two lines never earn an issue.\nTo create it anyway: `
       + 're-send the command prefixed with LASTMILE_SPLIT=1 (PowerShell: $env:LASTMILE_SPLIT=1;) and the user is asked, or '
       + 'the user types: lastmile split ok');
   }
   return null;
-}
-
-function stagesOrEmpty(hookPayload) {
-  try {
-    const toolInput = hookPayload.tool_input || {};
-    return splitStages(String(toolInput.command || ''), String(hookPayload.cwd || '.'), hookPayload.tool_name === 'PowerShell');
-  } catch (error) {
-    return [];
-  }
 }
 
 // ------------------------------------------------------------------ evidence

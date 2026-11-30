@@ -174,6 +174,49 @@ test('open work is your open pull requests plus the current branch’s unpushed 
   assert.equal(gateOn('gh pr create --fill', ahead), 'silent', 'a pull request for the current branch is the point');
 });
 
+test('unpushed commits count without origin/HEAD and without any remote (N4)', () => {
+  setGh([]);
+  const noHead = makeRepo('no-origin-head');
+  gitIn(noHead, 'remote', 'set-head', 'origin', '--delete');
+  addBranch(noHead, 'feat/unpushed', true);
+  assert.equal(gateOn('gh issue create -t x', noHead), 'deny');
+  const noRemote = pathTools.join(scratch, 'no-remote');
+  childProcess.execFileSync('git', [...GIT_IDENTITY, 'init', noRemote], { stdio: 'ignore' });
+  fileSystem.writeFileSync(pathTools.join(noRemote, 'README.md'), 'x\n');
+  gitIn(noRemote, 'add', '-A');
+  gitIn(noRemote, 'commit', '-m', 'initial');
+  addBranch(noRemote, 'feat/local', true);
+  assert.equal(gateOn('gh issue create -t x', noRemote), 'deny');
+  gitIn(noRemote, 'switch', 'main');
+  assert.equal(gateOn('gh issue create -t x', noRemote), 'silent', 'the default branch is not open work');
+});
+
+test('a pull or merge request for the current branch passes through glab and MCP as through gh (N5)', () => {
+  setGh([]);
+  const ahead = pathTools.join(scratch, 'ahead');
+  gitIn(ahead, 'remote', 'set-url', 'origin', 'https://github.com/o/r.git');
+  const mcp = (toolName, toolInput) => outcome(lastmile.gate({ session_id: 'n5', tool_name: toolName, tool_input: toolInput, cwd: ahead }));
+  assert.equal(gateOn('glab mr create --fill', ahead), 'silent');
+  assert.equal(mcp('mcp__github__create_pull_request', { owner: 'o', repo: 'r', head: 'work/current' }), 'silent');
+  assert.equal(mcp('mcp__gitlab-local__create_merge_request', { project_id: 'g/r' }), 'silent');
+  assert.equal(gateOn('gh pr create --fill', ahead), 'silent');
+  assert.equal(gateOn('glab issue create -t x', ahead), 'deny', 'an issue beside the unpushed branch is still denied');
+});
+
+test('creations after shell keywords, in quoted substitutions, after rejected forms and in PowerShell blocks (N6, N7)', () => {
+  setGh(OPEN_PULL_REQUEST);
+  for (const commandText of ['if true; then git switch -c x; fi', 'for b in a; do git switch -c "$b"; done', '{ git switch -c x; }',
+    '! git switch -c x', 'x="$(git switch -c y)"', 'echo "$(git switch -c x)"', 'echo "`git switch -c x`"',
+    'cat <<< "$x"; git switch -c y', 'echo $((1<<2)); git switch -c y']) {
+    assert.equal(gateOn(commandText, busy), 'deny', commandText);
+  }
+  for (const commandText of ['if ($true) { git switch -c x }', '& { git switch -c x }', 'foreach ($b in @("a")) { git switch -c $b }']) {
+    assert.equal(gateOn(commandText, busy, 'PowerShell'), 'deny', commandText);
+  }
+  assert.equal(gateOn('<# git switch -c x #>\nWrite-Host hi', busy, 'PowerShell'), 'silent', 'a PowerShell block comment is not a command (N7)');
+  assert.equal(gateOn('echo "the $(date) is not a creation"', busy), 'silent');
+});
+
 test('both override paths, the subagent rule and its switch', () => {
   setGh(OPEN_PULL_REQUEST);
   const denial = lastmile.gate({ session_id: 'over', tool_name: 'Bash', tool_input: { command: 'git switch -c x' }, cwd: busy });
