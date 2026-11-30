@@ -11,14 +11,23 @@ const childProcess = require('node:child_process');
 
 const PLUGIN_ROOT = pathTools.join(__dirname, '..');
 const scratch = fileSystem.mkdtempSync(pathTools.join(operatingSystem.tmpdir(), 'lastmile-test-'));
-const fakeGh = pathTools.join(scratch, 'fake-gh.js');
-fileSystem.writeFileSync(fakeGh, [
-  "const answer = JSON.parse(require('fs').readFileSync(__filename + '.json', 'utf8'));",
+// Fake forge CLIs: each answers from <script>.json and logs its arguments to <script>.calls.
+// The answer is an array (printed as JSON), {sleep: ms}, null (exit 1), or {error: text} (that text, exit 1).
+const FAKE_FORGE = [
+  "const fileSystem = require('fs');",
+  "fileSystem.appendFileSync(__filename + '.calls', JSON.stringify(process.argv.slice(2)) + '\\n');",
+  "const answer = JSON.parse(fileSystem.readFileSync(__filename + '.json', 'utf8'));",
   'if (answer && answer.sleep) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, answer.sleep); process.stdout.write("[]"); }',
+  'else if (answer && answer.error) { process.stderr.write(answer.error); process.exit(1); }',
   'else if (answer === null) process.exit(1);',
   'else process.stdout.write(JSON.stringify(answer));',
-].join('\n'));
-Object.assign(process.env, { CLAUDE_PLUGIN_DATA: pathTools.join(scratch, 'state'), LASTMILE_GH: fakeGh, BUSY: '' });
+].join('\n');
+const fakeGh = pathTools.join(scratch, 'fake-gh.js');
+const fakeGlab = pathTools.join(scratch, 'fake-glab.js');
+fileSystem.writeFileSync(fakeGh, FAKE_FORGE);
+fileSystem.writeFileSync(fakeGlab, FAKE_FORGE);
+fileSystem.writeFileSync(`${fakeGlab}.json`, '[]');
+Object.assign(process.env, { CLAUDE_PLUGIN_DATA: pathTools.join(scratch, 'state'), LASTMILE_GH: fakeGh, LASTMILE_GLAB: fakeGlab, BUSY: '' });
 for (const variable of ['LASTMILE_GATE', 'LASTMILE_DISABLE', 'LASTMILE_SUBAGENT_CREATE', 'LASTMILE_DEADLINE_MS']) delete process.env[variable];
 const lastmile = require('../hooks/lastmile.js');
 
@@ -27,6 +36,18 @@ const OPEN_PULL_REQUEST = [{ number: 7, headRefName: 'feat/open', title: 'Open t
 
 function setGh(answer) {
   fileSystem.writeFileSync(`${fakeGh}.json`, JSON.stringify(answer));
+}
+
+function setGlab(answer) {
+  fileSystem.writeFileSync(`${fakeGlab}.json`, JSON.stringify(answer));
+}
+
+// The calls each fake received since the last look.
+function takeCalls(fakeScript) {
+  const logFile = `${fakeScript}.calls`;
+  const calls = fileSystem.existsSync(logFile) ? fileSystem.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [];
+  fileSystem.rmSync(logFile, { force: true });
+  return calls;
 }
 
 function gitIn(repo, ...gitArguments) {
@@ -205,6 +226,41 @@ test('a pull or merge request for the current branch passes through glab and MCP
   assert.equal(mcp('mcp__gitlab-local__create_merge_request', { project_id: 'g/r' }), 'silent');
   assert.equal(gateOn('gh pr create --fill', ahead), 'silent');
   assert.equal(gateOn('glab issue create -t x', ahead), 'deny', 'an issue beside the unpushed branch is still denied');
+});
+
+test('GitLab: your open merge requests are open work, read with one glab call; GitHub remotes never call glab', () => {
+  const gitlab = makeRepo('gitlab-remote');
+  gitIn(gitlab, 'remote', 'set-url', 'origin', 'ssh://git@gitlab.example.invalid:2222/group/repo.git');
+  setGh(OPEN_PULL_REQUEST);
+  takeCalls(fakeGh);
+  takeCalls(fakeGlab);
+  setGlab([{ iid: 3, source_branch: 'feat/mr', title: 'Open MR' }]);
+  const denial = lastmile.gate({ session_id: 'gitlab', tool_name: 'Bash', tool_input: { command: 'git switch -c x' }, cwd: gitlab });
+  assert.equal(outcome(denial), 'deny');
+  assert.match(denial.hookSpecificOutput.permissionDecisionReason, /feat\/mr \(MR !3: Open MR\)/);
+  assert.deepEqual(takeCalls(fakeGlab), [['api', '-X', 'GET', 'projects/:fullpath/merge_requests', '-f', 'state=opened', '-f', 'scope=created_by_me', '-f', 'per_page=100']]);
+  assert.deepEqual(takeCalls(fakeGh), [], 'a GitLab remote never calls gh');
+  setGlab([]);
+  assert.equal(gateOn('git switch -c x', gitlab), 'silent', 'no open merge request lets it pass');
+  gitIn(gitlab, 'switch', '-c', 'feat/mine');
+  setGlab([{ iid: 4, source_branch: 'feat/mine', title: 'This branch' }]);
+  assert.equal(gateOn('glab mr create --fill', gitlab), 'silent', "the current branch's own merge request is not a second piece of work");
+  gitIn(gitlab, 'switch', 'main');
+  setGlab({ error: 'glab: To get started with GitLab CLI, please run: glab auth login\n' });
+  assert.equal(gateOn('git switch -c x', gitlab), 'silent', 'an unauthenticated glab changes nothing');
+  setGlab({ sleep: 30000 });
+  const started = Date.now();
+  const slow = runHook('gate', { session_id: 'gitlab-slow', tool_name: 'Bash', tool_input: { command: 'git switch -c x' }, cwd: gitlab }, { LASTMILE_DEADLINE_MS: '3000' });
+  assert.ok(Date.now() - started < 9000, 'a hanging glab is cut at the deadline');
+  assert.equal(slow.stdout, '');
+  takeCalls(fakeGlab);
+  setGlab([{ iid: 3, source_branch: 'feat/mr', title: 'Open MR' }]);
+  assert.equal(gateOn('git switch -c x', busy), 'deny', 'a local-path origin is read with gh');
+  gitIn(busy, 'remote', 'set-url', 'origin', 'https://github.com/o/r.git');
+  assert.equal(gateOn('git switch -c x', busy), 'deny');
+  gitIn(busy, 'remote', 'set-url', 'origin', pathTools.join(scratch, 'busy repo.git'));
+  assert.deepEqual(takeCalls(fakeGlab), [], 'a GitHub remote never calls glab');
+  setGlab([]);
 });
 
 test('creations after shell keywords, in quoted substitutions, after rejected forms and in PowerShell blocks (N6, N7)', () => {

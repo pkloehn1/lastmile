@@ -56,7 +56,7 @@ account of them:
 
 - the command that ran, and whether it succeeded;
 - the repository's git state;
-- your open pull requests, from `gh`.
+- your open pull requests, from `gh`, or merge requests, from `glab`.
 
 ### No new branch, issue or pull request beside open work (`gate`)
 
@@ -75,17 +75,40 @@ branch passes through `glab` and through either MCP tool, just as
 
 Open work is either of:
 
-- an open pull request of yours on GitHub (`gh pr list --author @me`);
+- an open pull request of yours on GitHub (`gh pr list --author @me`), or an
+  open merge request of yours on GitLab (below);
 - unpushed commits on the current branch, unless it is the default branch.
   Unpushed means:
   - past its upstream;
   - with no upstream, on no remote branch;
   - with no remote at all, not on the default branch.
 
-Open GitLab merge requests are not read: `glab mr list`'s documentation does not
-say whether `--author` accepts `@me`, nor what its JSON output contains, and no
-`glab` was available to try. On GitLab, only the current branch's unpushed
-commits count.
+The forge is chosen from `origin`. A host other than `github.com` is GitLab,
+read with one `glab` call:
+
+```text
+glab api -X GET projects/:fullpath/merge_requests -f state=opened -f scope=created_by_me -f per_page=100
+```
+
+That call runs in the repository, so `glab` fills in `:fullpath` and the host
+from the remote. Anything else uses `gh`, as before: `github.com`, no origin, a
+local path or a dotless SSH alias. Each command makes one call to one of the
+two, under the same 10-second deadline.
+
+The `glab` form comes from the installed binary's own help (glab 1.133.0):
+- `glab api` documents `-X GET` with `-f` fields as query parameters, and the
+  `:fullpath` placeholder.
+- `glab mr list --author` takes only a username, with no "mine" form, so it is
+  not used.
+
+The `state=opened` and `scope=created_by_me` parameters, and the `iid`, `title`
+and `source_branch` fields, are from GitLab's REST documentation. The hook was
+tested against a fake `glab`, not against a live GitLab.
+
+When `glab` is missing, not signed in, slow or failing, only the current
+branch's unpushed commits count there, as when `gh` fails. A GitHub Enterprise
+host is not `github.com`, so it is read with `glab`, which fails, and only its
+unpushed commits count. Other forges on a dotted host take the same path.
 
 Old local branches and backup branches are not open work. A branch that already
 exists, such as with `git checkout -B main origin/main`, creates nothing.
@@ -287,8 +310,8 @@ Ways round that remain, so you can watch for them:
 - **Commands the tokenizer cannot see:** a script file, `python -c "subprocess.run([...])"`,
   `git push origin HEAD:refs/heads/new`, a git alias (`git -c alias.nb="switch -c" nb x`),
   `Start-Process git -ArgumentList …`, or an issue made with `curl`.
-- **Open GitLab merge requests** are not open work (above); on GitLab only the
-  current branch's unpushed commits count.
+- **GitHub Enterprise and other forges on their own host** are read with
+  `glab` (above), which fails there, so only unpushed commits count.
 - **A command line the tokenizer cannot parse** passes, unless it is recognised as a creation.
 - **Weak evidence:** a configured command that runs nothing meaningful.
 - **Untracked build output** that is not gitignored changes the fingerprint

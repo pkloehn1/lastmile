@@ -556,10 +556,46 @@ function recognise(hookPayload) {
 
 // ------------------------------------------------------------------ the gate
 
-function ghProgram() {
-  const fakeGh = String(process.env.LASTMILE_GH || '');
-  if (!fakeGh) return { program: 'gh', prefix: [] };
-  return fakeGh.endsWith('.js') ? { program: process.execPath, prefix: [fakeGh] } : { program: fakeGh, prefix: [] };
+// The forge CLI to run: the real one, or a test double named by LASTMILE_GH / LASTMILE_GLAB.
+function forgeProgram(realName, overrideVariable) {
+  const fake = String(process.env[overrideVariable] || '');
+  if (!fake) return { program: realName, prefix: [] };
+  return fake.endsWith('.js') ? { program: process.execPath, prefix: [fake] } : { program: fake, prefix: [] };
+}
+
+function remoteHost(remoteUrl) {
+  const found = /^[a-z+]+:\/\/(?:[^@/]+@)?([^/:]+)/.exec(remoteUrl) || /^(?:[^@/]+@)?([^:/]+):/.exec(remoteUrl);
+  return found ? found[1] : '';
+}
+
+function parsedList(listed) {
+  try {
+    const parsed = listed.status === 0 ? JSON.parse(listed.output) : null;
+    return Array.isArray(parsed) ? parsed : null;
+  } catch (error) {
+    return null;
+  }
+}
+
+// Your open pull requests on GitHub: `gh pr list --author @me --state open`.
+function listGitHub(creation, repo, remaining) {
+  const { program, prefix } = forgeProgram('gh', 'LASTMILE_GH');
+  const ghArguments = [...prefix, 'pr', 'list', '--author', '@me', '--state', 'open', '--json', 'number,headRefName,title', '--limit', '100'];
+  if (creation.repoSlug) ghArguments.push('--repo', creation.repoSlug);
+  const requests = parsedList(runCommand(program, ghArguments, { workingDir: repo, timeoutMilliseconds: Math.min(8000, remaining() - 1000) }));
+  return { label: 'pull requests', tool: 'gh', requests: requests && requests.map((pullRequest) =>
+    ({ branch: pullRequest.headRefName, reference: `PR #${pullRequest.number}`, title: pullRequest.title })) };
+}
+
+// Your open merge requests on GitLab, for the repository glab finds from the working directory:
+// `glab api -X GET projects/:fullpath/merge_requests -f state=opened -f scope=created_by_me -f per_page=100`.
+function listGitLab(repo, remaining) {
+  const { program, prefix } = forgeProgram('glab', 'LASTMILE_GLAB');
+  const glabArguments = [...prefix, 'api', '-X', 'GET', 'projects/:fullpath/merge_requests',
+    '-f', 'state=opened', '-f', 'scope=created_by_me', '-f', 'per_page=100'];
+  const requests = parsedList(runCommand(program, glabArguments, { workingDir: repo, timeoutMilliseconds: Math.min(8000, remaining() - 1000) }));
+  return { label: 'merge requests', tool: 'glab', requests: requests && requests.map((mergeRequest) =>
+    ({ branch: mergeRequest.source_branch, reference: `MR !${mergeRequest.iid}`, title: mergeRequest.title })) };
 }
 
 // Open pull requests of yours (one gh call), plus the current branch's unpushed commits.
@@ -568,23 +604,18 @@ function openWork(creation, repo, startedAt) {
   const items = [];
   const notes = [];
   const currentBranch = repo ? git(repo, ['symbolic-ref', '-q', '--short', 'HEAD'], remaining()).output.trim() : '';
-  const { program, prefix } = ghProgram();
-  const ghArguments = [...prefix, 'pr', 'list', '--author', '@me', '--state', 'open', '--json', 'number,headRefName,title', '--limit', '100'];
-  if (creation.repoSlug) ghArguments.push('--repo', creation.repoSlug);
-  const listed = runCommand(program, ghArguments, { workingDir: repo, timeoutMilliseconds: Math.min(8000, remaining() - 1000) });
-  let pullRequests = null;
-  try {
-    pullRequests = listed.status === 0 ? JSON.parse(listed.output) : null;
-  } catch (error) { /* not JSON */ }
-  if (!Array.isArray(pullRequests)) {
-    pullRequests = [];
-    notes.push('open pull requests could not be read with gh, so only the current branch was checked');
-  }
-  for (const pullRequest of pullRequests) {
-    if (creation.kind === 'pull request' && pullRequest.headRefName === currentBranch) continue;
-    items.push(`- ${pullRequest.headRefName} (PR #${pullRequest.number}: ${pullRequest.title || ''})`);
-  }
   const originUrl = repo ? git(repo, ['remote', 'get-url', 'origin'], remaining()).output.trim().toLowerCase() : '';
+  // One forge call per command. GitLab through glab when origin names a host other than github.com (a dotted host
+  // name: local paths, file:// and dotless SSH aliases do not count); otherwise GitHub through gh, as before.
+  // Either fails quietly where the CLI is missing or not signed in.
+  const host = remoteHost(originUrl);
+  const onGitHub = Boolean(creation.repoSlug) || !host.includes('.') || host === 'github.com';
+  const listed = onGitHub ? listGitHub(creation, repo, remaining) : listGitLab(repo, remaining);
+  if (!listed.requests) notes.push(`open ${listed.label} could not be read with ${listed.tool}, so only the current branch was checked`);
+  for (const request of listed.requests || []) {
+    if (creation.kind === 'pull request' && request.branch === currentBranch) continue;
+    items.push(`- ${request.branch} (${request.reference}: ${request.title || ''})`);
+  }
   const sameRepo = !creation.repoSlug || originUrl.includes(creation.repoSlug.toLowerCase().replace(/\.git$/, ''));
   const defaultRef = repo ? git(repo, ['symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD'], remaining()).output.trim() : '';
   const hasLocal = (branch) => git(repo, ['rev-parse', '-q', '--verify', `refs/heads/${branch}`], remaining()).status === 0;
