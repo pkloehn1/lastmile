@@ -1,0 +1,16 @@
+{
+  "name": "lastmile",
+  "private": true,
+  "description": "Development tooling for the lastmile plugin. The hooks themselves use only Node's standard library.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test tests/hooks.test.js",
+    "lint": "eslint hooks tests eslint.config.js"
+  },
+  "devDependencies": {
+    "eslint": "10.11.0"
+  }
+}
