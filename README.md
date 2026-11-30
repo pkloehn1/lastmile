@@ -164,6 +164,15 @@ reason names the real cause and the fix that matches it:
   error. Anything shaped like a token is hidden.
 - **No answer in time,** or an answer that is not JSON: said as such.
 
+The cause sits in its own section of the denial, one fact a line:
+
+```text
+Your open pull requests could not be checked:
+  gh is not signed in. It said:
+    "To get started with GitHub CLI, please run:  gh auth login"
+  Fix: sign in with `gh auth login`, then try again.
+```
+
 Both ways past a denial work as for open work:
 - `LASTMILE_SPLIT=1` turns it into a prompt for you;
 - `/lastmile:split` (or `lastmile split ok`) passes the next creation.
@@ -196,6 +205,49 @@ So a `grep`, `echo`, commit message or here-document that mentions
 |---|---|
 | Main session | Denied. The reason starts "Not created:", lists what is open, and tells the model to stop and tell you, in plain words, what is open and what your choices are: put the work on the open branch (`git switch <branch>`), or create it anyway. The model may re-send the command prefixed with `LASTMILE_SPLIT=1` (PowerShell: `$env:LASTMILE_SPLIT=1;`) only after you say so in your own words, and you then confirm at the permission prompt, which stays the control. Where no prompt can reach you (see [Commands](#commands)), the prefix is denied. Or you type `/lastmile:split` (or `lastmile split ok`). |
 | Subagent | Denied, with no override. The subagent reports to its caller what it would have created. You can allow subagent creations for a session started with `LASTMILE_SUBAGENT_CREATE=allow`. |
+
+Every refusal and prompt is set out as short labelled sections with a blank
+line between them. A long title is cut with an ellipsis, so each list line
+stays on one line. A main-session denial reads:
+
+```text
+Not created: branch
+Repository: C:\work\shop
+
+Open work:
+  - feat/cart (PR #7: Cart totals round per line, not per…)
+
+Choices:
+  1. Put this work on the open branch as its own commit:
+     git switch feat/cart
+  2. Create it anyway: the user says so, or types /lastmile:split
+
+For Claude:
+  Stop and tell the user the two choices in plain words.
+  Create it anyway only after the user says so in their own words. Then:
+  - first write one line naming the action, for example:
+    "You asked to create it anyway, so I am sending it with lastmile's split;
+    you will be asked to confirm."
+  - then re-send the same command prefixed with
+      LASTMILE_SPLIT=1             (Bash)
+      $env:LASTMILE_SPLIT=1;       (PowerShell)
+  The user then confirms at the prompt.
+```
+
+The re-send then shows you this at the permission prompt:
+
+```text
+lastmile: create this branch even though work is open?
+Repository: C:\work\shop
+
+Open work:
+  - feat/cart (PR #7: Cart totals round per line, not per…)
+
+Approve only if you asked for it.
+```
+
+The line the model writes before it re-sends is an instruction only: no hook
+can check a sentence. The permission prompt is the control.
 
 The gate fails closed only once it has recognised a creation. Before that point,
 every failure lets the call through with a visible message:

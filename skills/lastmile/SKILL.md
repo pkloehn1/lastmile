@@ -239,6 +239,13 @@ as the whole command, alone, with nothing chained to it:
   asked for it. If you are not sure which action they mean, ask, naming the
   choices.
 
+Before every loosening step, write one line to the user naming the action, the
+reason and the prompt to come. This holds for a `LASTMILE_SPLIT=1` re-send too,
+which is the split action. For example: "You asked to create it anyway, so I am
+sending it with lastmile's split; you will be asked to confirm." Then send it,
+in the same reply. No hook can check that line, so it is yours to write every
+time.
+
 lastmile's answer comes with the call's result; give it to the user in one
 line. The user can also type `/lastmile:<action>` for any of the six.
 

@@ -600,19 +600,33 @@ function firstErrorLine(errorText) {
   return line.replace(/\b(?:gh[opsu]_|github_pat_|glpat-)[\w-]+|\b[\w-]{32,}\b/g, '[hidden]').slice(0, 200);
 }
 
-// Why a forge read failed, in plain words, with the fix that matches the cause.
+// Why a forge read failed, in plain words, with the fix that matches the cause: short lines, one fact each.
 function readFailure(listed, tool, signIn) {
   if (listed.missing) {
-    return `${tool} was not found. Install it; if it is installed, start Claude Code from a new terminal, because a terminal `
-      + 'opened before the install does not see it.';
+    return [`${tool} was not found.`, `Fix: install ${tool}. If it is installed, start Claude Code from a new terminal:`,
+      '     a terminal opened before the install does not see it.'];
   }
-  if (listed.timedOut) return `${tool} did not answer in time. Check the network, then try again.`;
+  if (listed.timedOut) return [`${tool} did not answer in time.`, 'Fix: check the network, then try again.'];
   const said = firstErrorLine(listed.errorText);
   if (listed.status !== 0 && said && /auth|log ?in|token|credential|401|403/i.test(said)) {
-    return `${tool} is not signed in: "${said}". Sign in with \`${signIn}\`, then try again.`;
+    return [`${tool} is not signed in. It said:`, `  "${said}"`, `Fix: sign in with \`${signIn}\`, then try again.`];
   }
-  if (listed.status !== 0) return `${tool} failed: "${said || `exit code ${listed.status}`}". Fix what it reports, then try again.`;
-  return `${tool} answered with something lastmile could not read.`;
+  if (listed.status !== 0) {
+    return [`${tool} failed. It said:`, `  "${said || `exit code ${listed.status}`}"`, 'Fix: deal with what it reports, then try again.'];
+  }
+  return [`${tool} answered with something lastmile could not read.`];
+}
+
+const TITLE_CAP = 48; // a list line stays on one line in a narrow terminal
+
+function cutTitle(title) {
+  const text = String(title || '').trim();
+  return text.length > TITLE_CAP ? `${text.slice(0, TITLE_CAP - 1).trimEnd()}…` : text;
+}
+
+// Refusals as short labelled sections, separated by blank lines.
+function sections(...parts) {
+  return parts.filter(Boolean).join('\n\n');
 }
 
 function forgeAnswer(listed, tool, signIn, label, toRequest) {
@@ -646,7 +660,7 @@ function listGitLab(repo, host, remaining) {
 function openWork(creation, repo, startedAt) {
   const remaining = () => DEADLINE_MILLISECONDS - (Date.now() - startedAt);
   const items = [];
-  let unread = '';
+  let unread = null;
   const currentBranch = repo ? git(repo, ['symbolic-ref', '-q', '--short', 'HEAD'], remaining()).output.trim() : '';
   const originUrl = repo ? git(repo, ['remote', 'get-url', 'origin'], remaining()).output.trim().toLowerCase() : '';
   // One forge call per command. GitLab through glab when origin names a host other than github.com or its
@@ -657,10 +671,10 @@ function openWork(creation, repo, startedAt) {
   const onGitHub = Boolean(creation.repoSlug) || !host.includes('.') || /(^|\.)github\.com$/.test(host);
   let listed = { requests: [] };
   if (creation.repoSlug || !localOrigin) listed = onGitHub ? listGitHub(creation, repo, remaining) : listGitLab(repo, host, remaining);
-  if (!listed.requests) unread = `- your open ${listed.label} could not be checked: ${listed.cause}`;
+  if (!listed.requests) unread = { label: listed.label, cause: listed.cause };
   for (const request of listed.requests || []) {
     if (creation.kind === 'pull request' && request.branch === currentBranch) continue;
-    items.push(`- ${request.branch} (${request.reference}: ${request.title || ''})`);
+    items.push({ branch: request.branch, line: `${request.branch} (${request.reference}: ${cutTitle(request.title)})` });
   }
   const sameRepo = !creation.repoSlug || originUrl.includes(creation.repoSlug.toLowerCase().replace(/\.git$/, ''));
   const defaultRef = repo ? git(repo, ['symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD'], remaining()).output.trim() : '';
@@ -675,8 +689,8 @@ function openWork(creation, repo, startedAt) {
     else if (hasRemote) range = ['HEAD', '--not', '--remotes'];
     else if (hasLocal(defaultBranch)) range = [`${defaultBranch}..HEAD`];
     const ahead = range.length ? Number(git(repo, ['rev-list', '--count', ...range], remaining()).output.trim()) : 0;
-    if (ahead > 0 && !items.some((item) => item.startsWith(`- ${currentBranch} (`))) {
-      items.push(`- ${currentBranch} (current branch, ${ahead} unpushed commit${ahead === 1 ? '' : 's'})`);
+    if (ahead > 0 && !items.some((item) => item.branch === currentBranch)) {
+      items.push({ branch: currentBranch, line: `${currentBranch} (current branch, ${ahead} unpushed commit${ahead === 1 ? '' : 's'})` });
     }
   }
   return { items, unread };
@@ -720,37 +734,41 @@ const VALID_CONTROL = 'Valid actions: status, init, on (sent at once); off, spli
 function controlAnswer(control, hookPayload, sessionId) {
   const action = control.action;
   if (![...READ_ONLY_ACTIONS, ...LOOSENING_ACTIONS].includes(action)) {
-    return preToolAnswer('deny', `Not done: lastmile has no action "${action}". ${VALID_CONTROL} Pick the one the user asked for, `
-      + 'or ask them which they mean.');
+    return preToolAnswer('deny', sections(`Not done: lastmile has no action "${action}".`,
+      'Valid actions:\n  status, init, on          sent at once\n  off, split, init-confirm  the user confirms each',
+      'For Claude:\n  Pick the one the user asked for, or ask them which they mean.'));
   }
   const callId = String(hookPayload.tool_use_id || '');
-  if (!callId) return preToolAnswer('deny', 'Not done: this call has no tool_use_id, so lastmile cannot tie the action to it.');
+  if (!callId) return preToolAnswer('deny', sections(`Not done: lastmile ${action}`, 'Why: this call has no tool_use_id,\nso lastmile cannot tie the action to it.'));
   const loosening = LOOSENING_ACTIONS.includes(action);
   if (loosening && hookPayload.agent_id) {
     logDecision(sessionId, { decision: 'deny-subagent-control', action });
-    return preToolAnswer('deny', `Not done: a subagent cannot send lastmile ${action}, and has no override. Report to your caller `
-      + 'what you wanted and why.');
+    return preToolAnswer('deny', sections(`Not done: lastmile ${action}`, 'Why: a subagent cannot send it, and has no override.',
+      'For the subagent:\n  Report to your caller what you wanted and why.'));
   }
   const mode = String(hookPayload.permission_mode || '');
   if (loosening && !PROMPTING_MODES.has(mode)) {
     logDecision(sessionId, { decision: 'deny-no-prompt', action, mode });
-    return preToolAnswer('deny', `Not done: in permission mode "${mode || 'unknown'}" Claude Code cannot ask the user to confirm, `
-      + `so lastmile takes ${action} only from the user. Tell the user they can type ${USER_COMMAND[action]}.`);
+    return preToolAnswer('deny', sections(`Not done: lastmile ${action}`,
+      `Why: in permission mode "${mode || 'unknown'}" Claude Code cannot ask the user to confirm,\n`
+      + `so lastmile takes ${action} only from the user.`,
+      `For Claude:\n  Tell the user they can type ${USER_COMMAND[action]}.`));
   }
   const state = loadState(sessionId);
   if (action === 'init-confirm' && !state.pending_init) {
-    return preToolAnswer('deny', 'Not done: nothing has been previewed to write. Send lastmile control init first, show the user the '
-      + 'preview, and confirm only if they ask for it.');
+    return preToolAnswer('deny', sections('Not done: lastmile init-confirm', 'Why: nothing has been previewed to write.',
+      'For Claude:\n  Send lastmile control init first and show the user the preview.\n  Confirm only if they ask for it.'));
   }
   updateState(sessionId, (latest) => { latest.control_calls = { ...(latest.control_calls || {}), [callId]: action }; });
   logDecision(sessionId, { decision: loosening ? 'ask-control' : 'allow-control', action });
   if (!loosening) return preToolAnswer('allow', `lastmile ${action}`);
   const question = {
-    off: 'switch lastmile OFF for this session?',
-    split: `let one new branch, issue or pull request through beside open work in ${state.last_denied || 'any repository'}?`,
-    'init-confirm': `write ${state.pending_init?.path} exactly as previewed?`,
+    off: 'lastmile: switch lastmile OFF for this session?',
+    split: 'lastmile: let one new branch, issue or pull request through beside open work?\n'
+      + `Repository: ${state.last_denied || 'any repository'}`,
+    'init-confirm': `lastmile: write this file exactly as previewed?\nFile: ${state.pending_init?.path}`,
   }[action];
-  return preToolAnswer('ask', `lastmile: ${question}\nThe model is asking for this on your behalf. Approve only if you asked for it.`);
+  return preToolAnswer('ask', sections(question, 'Approve only if you asked for it.'));
 }
 
 // The user-only slash commands are never the model's to run, even when the user's message names them.
@@ -758,8 +776,9 @@ function skillAnswer(hookPayload) {
   const toolInput = hookPayload.tool_input || {};
   const named = /^\/?lastmile:(off|split|init-confirm)$/.exec(String(toolInput.skill || toolInput.command || toolInput.name || '').trim());
   if (!named) return null;
-  return preToolAnswer('deny', `Not done: /lastmile:${named[1]} is the user's own command. Ask the user whether they want it; `
-    + `they can type ${USER_COMMAND[named[1]]}, or you can send the control form for them to confirm.`);
+  return preToolAnswer('deny', sections(`Not done: /lastmile:${named[1]} is the user's own command.`,
+    `For Claude:\n  Ask the user whether they want it. They can type ${USER_COMMAND[named[1]]},\n`
+    + '  or you can send the control form for them to confirm.'));
 }
 
 function gate(hookPayload) {
@@ -773,8 +792,8 @@ function gate(hookPayload) {
   try { // a creation is recognised: from here on, any failure denies
     return decide(hookPayload, sessionId, creations);
   } catch (error) {
-    return preToolAnswer('deny', `Not created: lastmile could not check this ${creations[0].kind} (${error.message}). `
-      + 'Stop and tell the user. They can type /lastmile:off, or start Claude Code with LASTMILE_GATE=off.');
+    return preToolAnswer('deny', sections(`Not created: ${creations[0].kind}`, `Why: lastmile could not check it:\n  ${error.message}`,
+      'For Claude:\n  Stop and tell the user. They can type /lastmile:off,\n  or start Claude Code with LASTMILE_GATE=off.'));
   }
 }
 
@@ -793,14 +812,18 @@ function decide(hookPayload, sessionId, creations) {
     const { items, unread } = checked.get(checkKey);
     if (!items.length && !unread) continue;
     const where = creation.repoSlug || repo || 'this repository';
-    const listing = [...items, unread].filter(Boolean).join('\n');
+    const heading = `Not created: ${creation.kind}\nRepository: ${where}`;
+    const openSection = items.length ? `Open work:\n${items.map((item) => `  - ${item.line}`).join('\n')}` : '';
+    const unreadSection = unread
+      ? `Your open ${unread.label} could not be checked:\n${unread.cause.map((line) => `  ${line}`).join('\n')}` : '';
+    const listing = sections(openSection, unreadSection);
     const state = loadState(sessionId);
     if (agentId) {
       if (String(process.env.LASTMILE_SUBAGENT_CREATE || '').trim().toLowerCase() === 'allow') continue;
       logDecision(sessionId, { decision: 'deny-subagent', repo: where, kind: creation.kind });
-      return preToolAnswer('deny', `Not created: ${creation.kind} in ${where}. ${items.length ? 'Work is already open there' : 'Its open work could not be checked'}:\n`
-        + `${listing}\nSubagents cannot create a branch, issue or pull request here, and have no override. Stop, and report `
-        + 'to your caller what you would have created and why.');
+      return preToolAnswer('deny', sections(heading, listing, 'For the subagent:\n'
+        + '  Subagents cannot create a branch, issue or pull request here, and have no override.\n'
+        + '  Stop, and report to your caller what you would have created and why.'));
     }
     const approval = state.split_ok || {};
     if ((approval.repo === '*' || approval.repo === where) && (state.turn || 0) <= (approval.turn || 0) + 1) {
@@ -810,24 +833,33 @@ function decide(hookPayload, sessionId, creations) {
     }
     if (creation.splitRequested && !PROMPTING_MODES.has(String(hookPayload.permission_mode || ''))) {
       logDecision(sessionId, { decision: 'deny-no-prompt', repo: where, kind: creation.kind });
-      return preToolAnswer('deny', `Not created: ${creation.kind} in ${where}. In permission mode "${hookPayload.permission_mode || 'unknown'}" `
-        + `Claude Code cannot ask the user to confirm LASTMILE_SPLIT=1. Tell the user what is open; they can type ${USER_COMMAND.split}.`);
+      return preToolAnswer('deny', sections(heading,
+        `Why: in permission mode "${hookPayload.permission_mode || 'unknown'}" Claude Code cannot ask the user\n`
+        + 'to confirm LASTMILE_SPLIT=1.', listing,
+        `For Claude:\n  Tell the user what is open. They can type ${USER_COMMAND.split}.`));
     }
     if (creation.splitRequested) {
       logDecision(sessionId, { decision: 'ask', repo: where, kind: creation.kind });
-      return preToolAnswer('ask', `lastmile: create a ${creation.kind} in ${where} even though this is open?\n${listing}\n`
-        + 'Approve only if you asked for it.');
+      return preToolAnswer('ask', sections(`lastmile: create this ${creation.kind} even though work is open?\nRepository: ${where}`,
+        listing, 'Approve only if you asked for it.'));
     }
     updateState(sessionId, (latest) => { latest.last_denied = where; });
     logDecision(sessionId, { decision: 'deny', repo: where, kind: creation.kind });
-    const firstBranch = items.length ? items[0].slice(2).split(' (')[0] : '';
-    const choices = firstBranch
-      ? `put this work on the open branch (git switch ${firstBranch}) as its own commit, or create the ${creation.kind} anyway`
-      : `fix the cause above and try again, or create the ${creation.kind} anyway`;
-    return preToolAnswer('deny', `Not created: ${creation.kind} in ${where}. ${items.length ? 'Work is already open there' : 'Its open work could not be checked'}:\n`
-      + `${listing}\nStop and tell the user, in plain words, what is open and that they can ${choices}. Create it anyway `
-      + 'only after the user says so in their own words: then re-send the same command prefixed with LASTMILE_SPLIT=1 '
-      + '(PowerShell: $env:LASTMILE_SPLIT=1;), and the user confirms at the prompt. The user can also type /lastmile:split.');
+    const firstChoice = items.length
+      ? `  1. Put this work on the open branch as its own commit:\n     git switch ${items[0].branch}`
+      : '  1. Fix the cause above, then try again.';
+    return preToolAnswer('deny', sections(heading, listing,
+      `Choices:\n${firstChoice}\n  2. Create it anyway: the user says so, or types /lastmile:split`,
+      'For Claude:\n'
+      + '  Stop and tell the user the two choices in plain words.\n'
+      + '  Create it anyway only after the user says so in their own words. Then:\n'
+      + '  - first write one line naming the action, for example:\n'
+      + '    "You asked to create it anyway, so I am sending it with lastmile\'s split;\n'
+      + '    you will be asked to confirm."\n'
+      + '  - then re-send the same command prefixed with\n'
+      + '      LASTMILE_SPLIT=1             (Bash)\n'
+      + '      $env:LASTMILE_SPLIT=1;       (PowerShell)\n'
+      + '  The user then confirms at the prompt.'));
   }
   return null;
 }
@@ -909,18 +941,19 @@ function stop(hookPayload) {
     const commands = configuredCommands(repo);
     const currentPrint = commands === null ? null : fingerprint(repo);
     if (!currentPrint || currentPrint === entry.prior) continue;
-    if (typeof commands === 'string') missing.push(`${repo}: ${commands}`);
+    if (typeof commands === 'string') missing.push(`${repo}:\n      ${commands}`);
     else {
       for (const command of commands) {
-        if ((entry.runs || {})[command] !== currentPrint) missing.push(`${repo}: \`${command}\` has not succeeded since the tree last changed`);
+        if ((entry.runs || {})[command] !== currentPrint) missing.push(`${repo}:\n      ${command}`);
       }
     }
   }
   if (!missing.length) return null;
   updateState(sessionId, (latest) => { latest.blocked = [...(latest.blocked || []), currentTurn].slice(-20); });
   logDecision(sessionId, { decision: gateMode() === 'on' ? 'block' : 'remind', missing });
-  const reason = `Not finished: files changed, and these commands from .lastmile.json have not passed since:\n${missing.map((item) => `- ${item}`).join('\n')}\n`
-    + 'Run them now and report what they printed. If one cannot run here, tell the user which one and why.';
+  const reason = sections('Not finished: files changed since these .lastmile.json commands last passed.',
+    `Not passed since the change:\n${missing.map((item) => `  - ${item}`).join('\n')}`,
+    'For Claude:\n  Run them now and report what they printed.\n  If one cannot run here, tell the user which one and why.');
   return gateMode() === 'on' ? { decision: 'block', reason } : { systemMessage: reason };
 }
 

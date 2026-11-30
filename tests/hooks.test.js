@@ -285,9 +285,11 @@ test('an unreadable forge denies the creation, naming the real cause and its fix
     setAnswer({ error: `none of the git remotes configured for this repository point to a known host. Please use \`${forge} auth login\`\n` });
     const unsigned = reasonFor(repo, `unsigned-${forge}`);
     assert.ok(unsigned.startsWith('Not created:'), 'the outcome comes first');
-    assert.ok(unsigned.includes(`${forge} is not signed in: "none of the git remotes`) && unsigned.includes(`Sign in with \`${signIn}\``), `${forge}: not signed in`);
+    assert.ok(unsigned.includes(`  ${forge} is not signed in. It said:\n    "none of the git remotes`)
+      && unsigned.includes(`  Fix: sign in with \`${signIn}\`, then try again.`), `${forge}: not signed in`);
     setAnswer({ error: 'HTTP 500: Internal Server Error\nmore detail\n' });
-    assert.ok(reasonFor(repo, `http-${forge}`).includes(`${forge} failed: "HTTP 500: Internal Server Error". Fix what it reports`), `${forge}: HTTP error, first line only`);
+    const failed = reasonFor(repo, `http-${forge}`);
+    assert.ok(failed.includes(`${forge} failed. It said:\n    "HTTP 500: Internal Server Error"\n`) && !failed.includes('more detail'), `${forge}: HTTP error, first line only`);
     setAnswer({ error: 'HTTP 401: token glpat-abcdefghijklmnopqrst was rejected\n' });
     const tokenReason = reasonFor(repo, `token-${forge}`);
     assert.ok(!tokenReason.includes('glpat-abcdefghijklmnopqrst') && tokenReason.includes('[hidden]'), `${forge}: a token in the error is never shown`);
@@ -345,7 +347,8 @@ test('both override paths, the subagent rule and its switch', () => {
   const denial = lastmile.gate({ session_id: 'over', tool_name: 'Bash', tool_input: { command: 'git switch -c x' }, cwd: busy });
   const reason = denial.hookSpecificOutput.permissionDecisionReason;
   assert.match(reason, /PR #7: Open thing/);
-  assert.ok(reason.split('\n').some((line) => line.includes('LASTMILE_SPLIT=1') && line.includes('/lastmile:split')), 'both overrides on one line');
+  assert.ok(reason.includes('types /lastmile:split') && /^ {6}LASTMILE_SPLIT=1 +\(Bash\)$/m.test(reason)
+    && /^ {6}\$env:LASTMILE_SPLIT=1; +\(PowerShell\)$/m.test(reason), 'both overrides, each prefix on its own line');
   assert.equal(gateOn('LASTMILE_SPLIT=1 git switch -c x', busy), 'ask');
   assert.equal(gateOn('$env:LASTMILE_SPLIT=1; gh issue create -t x', busy, 'PowerShell'), 'ask');
   lastmile.prompt({ session_id: 'over', prompt: 'lastmile split ok', cwd: busy });
@@ -392,13 +395,13 @@ test('a hanging gh is cut at the deadline, and four creations share one gh call'
   const slow = runHook('gate', { session_id: 'slow', tool_name: 'Bash', tool_input: { command: 'gh issue create -t x' }, cwd: ahead }, { LASTMILE_DEADLINE_MS: '3000' });
   assert.ok(Date.now() - started < 9000, 'answered inside the deadline');
   assert.match(slow.stdout, /deny/);
-  assert.match(slow.stdout, /could not be checked: gh did not answer in time/);
+  assert.match(slow.stdout, /could not be checked:\\n {2}gh did not answer in time/);
   const fresh = makeRepo('fresh');
   started = Date.now();
   takeCalls(fakeGh);
   const many = runHook('gate', { session_id: 'slow', tool_name: 'Bash', tool_input: { command: 'git switch -c a && git switch -c b && git switch -c c && git switch -c d' }, cwd: fresh }, { LASTMILE_DEADLINE_MS: '3000' });
   assert.ok(Date.now() - started < 9000, 'four creations answered inside one deadline');
-  assert.match(many.stdout, /could not be checked: gh did not answer in time/, 'an unread forge denies');
+  assert.match(many.stdout, /could not be checked:\\n {2}gh did not answer in time/, 'an unread forge denies');
   assert.equal(takeCalls(fakeGh).length, 1, 'one gh call for four creations');
   setGh([]);
 });
@@ -424,8 +427,8 @@ test('evidence check: blocks only a changed tree, once a turn, whatever the mess
   edited();
   const first = stopped();
   assert.equal(outcome(first), 'block');
-  assert.match(first.reason, /`make test`/);
-  assert.match(first.reason, /`make publish`/);
+  assert.match(first.reason, /^ {6}make test$/m);
+  assert.match(first.reason, /^ {6}make publish$/m);
   assert.equal(stopped(), null, 'after the block, nothing more that turn (review 2, N1)');
   assert.equal(stopped(), null);
   userPrompt();
@@ -443,8 +446,8 @@ test('evidence check: blocks only a changed tree, once a turn, whatever the mess
   ran('make publish');
   const masked = stopped();
   assert.equal(outcome(masked), 'block', 'masked, background, help and version runs do not count');
-  assert.match(masked.reason, /`make test`/);
-  assert.doesNotMatch(masked.reason, /`make publish`/);
+  assert.match(masked.reason, /^ {6}make test$/m);
+  assert.doesNotMatch(masked.reason, /^ {6}make publish$/m);
   userPrompt();
   edited();
   ran('make test 2>&1');
@@ -708,7 +711,7 @@ test('control form: off, split and init-confirm are asked and applied only when 
   const off = toolPayload(controlForm('off'), 'loose');
   const asked = lastmile.gate(off);
   assert.equal(outcome(asked), 'ask');
-  assert.match(asked.hookSpecificOutput.permissionDecisionReason, /^lastmile: switch lastmile OFF for this session\?\n.*Approve only if you asked for it/);
+  assert.equal(asked.hookSpecificOutput.permissionDecisionReason, 'lastmile: switch lastmile OFF for this session?\n\nApprove only if you asked for it.');
   assert.equal(lastmile.loadState('loose').off, undefined, 'asking changes nothing: a No never reaches record');
   const otherCall = toolPayload(controlForm('off'), 'loose');
   assert.match(contextOf(lastmile.record(ranPayload(otherCall))), /lastmile did nothing/, 'a call the gate never answered applies nothing');
@@ -720,7 +723,8 @@ test('control form: off, split and init-confirm are asked and applied only when 
   setGh(OPEN_PULL_REQUEST);
   assert.equal(gateOn('git switch -c loose-split', busy, 'Bash', { session_id: 'loose-split' }), 'deny');
   const split = toolPayload(controlForm('split'), 'loose-split');
-  assert.match(lastmile.gate(split).hookSpecificOutput.permissionDecisionReason, /let one new branch, issue or pull request through beside open work in .*busy repo/);
+  assert.match(lastmile.gate(split).hookSpecificOutput.permissionDecisionReason,
+    /^lastmile: let one new branch, issue or pull request through beside open work\?\nRepository: .*busy repo\n\nApprove only if you asked for it\.$/);
   lastmile.record(ranPayload(split));
   assert.equal(gateOn('git switch -c loose-split', busy, 'Bash', { session_id: 'loose-split' }), 'silent');
   assert.equal(gateOn('git switch -c loose-split-2', busy, 'Bash', { session_id: 'loose-split' }), 'deny', 'one creation only');
@@ -733,18 +737,18 @@ test('control form: off, split and init-confirm are asked and applied only when 
   assert.equal(outcome(lastmile.gate(preview)), 'allow');
   assert.match(contextOf(lastmile.record(ranPayload(preview))), /Nothing written yet/);
   const confirm = { ...toolPayload(controlForm('init-confirm'), 'loose-init'), cwd: initRepo };
-  assert.match(lastmile.gate(confirm).hookSpecificOutput.permissionDecisionReason, /write .*\.lastmile\.json exactly as previewed\?/);
+  assert.match(lastmile.gate(confirm).hookSpecificOutput.permissionDecisionReason, /^lastmile: write this file exactly as previewed\?\nFile: .*\.lastmile\.json\n\nApprove only if you asked for it\.$/);
   assert.ok(!fileSystem.existsSync(pathTools.join(initRepo, '.lastmile.json')), 'nothing written before the confirmed call ran');
   assert.match(contextOf(lastmile.record(ranPayload(confirm))), /Written: /);
   assert.ok(fileSystem.existsSync(pathTools.join(initRepo, '.lastmile.json')));
 
   for (const action of ['off', 'split', 'init-confirm']) {
     const refusal = lastmile.gate(toolPayload(controlForm(action), 'loose-agent', { agent_id: 'worker', agent_type: 'general-purpose' }));
-    assert.match(refusal.hookSpecificOutput.permissionDecisionReason, /^Not done: a subagent cannot send lastmile/, `subagent: ${action}`);
+    assert.match(refusal.hookSpecificOutput.permissionDecisionReason, new RegExp(`^Not done: lastmile ${action}\\n\\nWhy: a subagent cannot send it`), `subagent: ${action}`);
     for (const mode of ['bypassPermissions', 'dontAsk', 'someNewMode', undefined]) {
       const denial = lastmile.gate(toolPayload(controlForm(action), 'loose-mode', { permission_mode: mode }));
       assert.equal(outcome(denial), 'deny', `${action} under ${mode}`);
-      assert.match(denial.hookSpecificOutput.permissionDecisionReason, new RegExp(`cannot ask the user to confirm.*type /lastmile:${action}`));
+      assert.match(denial.hookSpecificOutput.permissionDecisionReason, new RegExp(`cannot ask the user to confirm,[\\s\\S]*type /lastmile:${action}`));
     }
   }
   assert.equal(outcome(lastmile.gate(toolPayload(controlForm('status'), 'loose-agent', { agent_id: 'worker' }))), 'allow', 'a subagent may read');
@@ -754,9 +758,53 @@ test('control form: off, split and init-confirm are asked and applied only when 
   assert.equal(gateOn('LASTMILE_SPLIT=1 git switch -c by-prefix', busy, 'Bash', { permission_mode: 'bypassPermissions' }), 'deny',
     'the prefix is a loosening action too');
   const unknown = lastmile.gate(toolPayload(controlForm('disable'), 'loose'));
-  assert.match(unknown.hookSpecificOutput.permissionDecisionReason, /no action "disable"\. Valid actions: status, init, on .*off, split, init-confirm/);
+  assert.match(unknown.hookSpecificOutput.permissionDecisionReason, /no action "disable"\.\n\nValid actions:\n {2}status, init, on +sent at once\n {2}off, split, init-confirm +the user confirms each/);
   const noCallId = lastmile.gate({ ...toolPayload(controlForm('status'), 'loose'), tool_use_id: undefined });
   assert.equal(outcome(noCallId), 'deny', 'no call id: nothing to tie the action to');
+});
+
+test('refusals are short labelled sections: blank lines between them, no line near 100 characters, titles cut', () => {
+  setGh([{ number: 7, headRefName: 'feat/open', title: 'A very long pull request title that would wrap a narrow terminal line' }]);
+  const denial = lastmile.gate({ session_id: 'layout', tool_name: 'Bash', tool_input: { command: 'git switch -c x' }, cwd: busy, permission_mode: 'default' });
+  assert.equal(denial.hookSpecificOutput.permissionDecisionReason, [
+    'Not created: branch', `Repository: ${busy}`, '',
+    'Open work:', '  - feat/open (PR #7: A very long pull request title that would wrap…)', '',
+    'Choices:', '  1. Put this work on the open branch as its own commit:', '     git switch feat/open',
+    '  2. Create it anyway: the user says so, or types /lastmile:split', '',
+    'For Claude:', '  Stop and tell the user the two choices in plain words.',
+    '  Create it anyway only after the user says so in their own words. Then:',
+    '  - first write one line naming the action, for example:',
+    '    "You asked to create it anyway, so I am sending it with lastmile\'s split;',
+    '    you will be asked to confirm."',
+    '  - then re-send the same command prefixed with',
+    '      LASTMILE_SPLIT=1             (Bash)', '      $env:LASTMILE_SPLIT=1;       (PowerShell)',
+    '  The user then confirms at the prompt.',
+  ].join('\n'));
+  const asked = lastmile.gate({ session_id: 'layout', tool_name: 'Bash', tool_input: { command: 'LASTMILE_SPLIT=1 git switch -c x' }, cwd: busy, permission_mode: 'default' });
+  assert.equal(asked.hookSpecificOutput.permissionDecisionReason, [
+    'lastmile: create this branch even though work is open?', `Repository: ${busy}`, '',
+    'Open work:', '  - feat/open (PR #7: A very long pull request title that would wrap…)', '',
+    'Approve only if you asked for it.',
+  ].join('\n'));
+  setGh(null);
+  const reasons = [denial, asked,
+    lastmile.gate({ session_id: 'layout', tool_name: 'Bash', tool_input: { command: 'git switch -c x' }, cwd: busy, permission_mode: 'default' }),
+    lastmile.gate({ session_id: 'layout', tool_name: 'Bash', tool_input: { command: 'git switch -c x' }, cwd: busy, agent_id: 'worker' }),
+    lastmile.gate({ session_id: 'layout', tool_name: 'Bash', tool_input: { command: 'LASTMILE_SPLIT=1 git switch -c x' }, cwd: busy, permission_mode: 'dontAsk' }),
+    lastmile.gate(toolPayload(controlForm('nonsense'), 'layout')),
+    lastmile.gate(toolPayload(controlForm('off'), 'layout', { permission_mode: 'bypassPermissions' })),
+  ].map((response) => response.hookSpecificOutput.permissionDecisionReason);
+  for (const reason of reasons) {
+    assert.match(reason, /^(?:Not created|Not done|lastmile): .*\n/, 'the outcome or the question comes first');
+    assert.match(reason, /\n\n/, 'sections are separated by a blank line');
+    for (const line of reason.split('\n').filter((text) => !/^(?:Repository|File): /.test(text))) {
+      assert.ok(line.length < 90, `short enough not to wrap: ${line}`);
+    }
+  }
+  setGh([]);
+  const core = lastmile.skillCore();
+  assert.match(core, /Before every loosening step, write one line to the user naming the action/);
+  assert.match(core, /No hook can check that line/);
 });
 
 test('the control form run by hand prints a note and changes nothing; the core hands the model the real path', () => {
