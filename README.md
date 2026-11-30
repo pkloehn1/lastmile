@@ -36,9 +36,14 @@ to the latest release — a copied directory has no such path, which is why this
 installs as a plugin.
 
 The hooks need `node` on `PATH`, as ECC and ponytail do. They use only Node's
-standard library, and nothing is installed into your projects. Without `node`,
-each hook fails and Claude Code shows a hook error. The tool call still goes
-ahead, because no lastmile hook is configured to block when it fails.
+standard library. They write into your project only when you ask:
+`lastmile init confirm` writes `.lastmile.json`.
+
+Without `node`, each hook fails and Claude Code shows a hook error on every
+call. The tool call still goes ahead, because no lastmile hook is configured to
+block when it fails. No lastmile switch can silence those errors, because the
+switches are read by the hook, which then cannot start. Disable the plugin
+instead (`claude plugin disable lastmile@lastmile`).
 
 Then, in each repository, type `lastmile init` once (see
 [`.lastmile.json`](#lastmilejson)).
@@ -62,20 +67,37 @@ the target repository's open work. The commands it recognises:
 |---|---|
 | A branch | `git switch -c`, `git checkout -b`, `git branch <new>`, `git worktree add`, `git stash branch`, `gh issue develop`, MCP `create_branch` |
 | An issue | `gh issue create`, `gh api` POST to `issues` or GraphQL `createIssue`, `glab issue create`, MCP `create_issue` |
-| A pull or merge request | `gh pr create`, `gh api` POST to `pulls`, `glab mr create`, MCP `create_pull_request` or `create_merge_request` |
+| A pull or merge request | `gh pr create`, `gh api` POST to `pulls` or GraphQL `createPullRequest`, `glab mr create`, MCP `create_pull_request` or `create_merge_request` |
+
+A merge request is treated as a pull request throughout, so one for the current
+branch passes through `glab` and through either MCP tool, just as
+`gh pr create` does.
 
 Open work is either of:
 
-- an open pull request of yours (`gh pr list --author @me`);
+- an open pull request of yours on GitHub (`gh pr list --author @me`);
 - unpushed commits on the current branch, unless it is the default branch.
+  Unpushed means:
+  - past its upstream;
+  - with no upstream, on no remote branch;
+  - with no remote at all, not on the default branch.
+
+Open GitLab merge requests are not read: `glab mr list`'s documentation does not
+say whether `--author` accepts `@me`, nor what its JSON output contains, and no
+`glab` was available to try. On GitLab, only the current branch's unpushed
+commits count.
 
 Old local branches and backup branches are not open work. A branch that already
 exists, such as with `git checkout -B main origin/main`, creates nothing.
 
 The gate reads command structure, not text. Its tokenizer understands:
 
-- quotes, here-documents and PowerShell here-strings;
-- `;`, `&&`, `||`, pipes, `$(…)` and backticks;
+- single, double and ANSI-C quotes, here-documents, `<<<`, arithmetic `$((…))`,
+  PowerShell here-strings and block comments;
+- `;`, `&&`, `||`, pipes, `(…)`, `$(…)` and backticks, including inside double
+  quotes;
+- Bash keywords that start a compound command (`if`, `then`, `do`, `else`,
+  `while`, `{`, `!`), and PowerShell script blocks `{ … }`;
 - `git -C`, `cd x &&`, wrappers such as `sudo` and `xargs`, and `bash -c` style payloads.
 
 So a `grep`, `echo`, commit message or here-document that mentions
@@ -112,17 +134,27 @@ A run does not count when its success could hide a failure:
 - it is spelled differently from the configured command, such as with
   `--help`, `--version` or a narrowing filter.
 
-At the end of a turn (`Stop`), and of each subagent (`SubagentStop`), `stop`
-compares the tree with where the turn started. It reads nothing of the final
-message.
+Untracked files up to 1 MB are hashed by content, so touching one without
+changing it is no change. Larger ones are compared by size and time.
+
+At the end of each main-session turn (`Stop`), `stop` compares each configured
+repository's tree with where the turn started. It reads nothing of the final
+message, and it does not run for subagents: their edits are checked when the
+main turn ends.
+
+The starting point is taken afresh at every prompt, so edits you make between
+turns never count against the model. That costs one fingerprint per configured
+repository the session holds: about a second on a large repository, with 8
+seconds in all per prompt. A repository not fingerprinted in that time is
+dropped, never counted as changed, and the next edit in it registers it again.
 
 | The turn | What happens |
 |---|---|
-| Changed nothing (discussion, reading) | Silent |
-| Changed files, and every configured command succeeded at the current tree | Silent |
+| Changed nothing (discussion, reading) | Nothing |
+| Changed files, and every configured command succeeded at the current tree | Nothing |
 | Changed files, and a configured command has not | Blocked once, naming each command. Run them and report what they printed, or say which you did not run and why. |
-| Blocked already, or another `Stop` hook has continued the turn (`stop_hook_active`) | The same list as context, once, then silent |
-| Changed files in a repository with no `.lastmile.json` | A reminder as context, once a turn, never a block |
+| Blocked already this turn, or another `Stop` hook has continued the turn (`stop_hook_active`) | Nothing |
+| Any turn in a repository with no `.lastmile.json` | Nothing |
 
 ### The skill's core at session start and in every subagent (`session`, `subagent`)
 
@@ -151,28 +183,36 @@ The file sits at the repository root and names the commands whose success the
 Only `test` and `artifact` are allowed, each a list of commands, spelled exactly
 as they are run. An invalid file is named in the block's reason.
 
-**`lastmile init`** writes the file for you. At session start, in a git
-repository without one, `session` proposes it in one visible line. Nothing is
-written until you type `lastmile init`.
+**Setting it up** follows ECC's project setup (`/project-init`): detect, show
+what would change, then apply only after you confirm. At session start, in a
+git repository without the file, `session` proposes it in one visible line.
+Then two steps, each typed as the whole prompt:
 
-The command reads a short table at the repository root:
+1. `lastmile init` shows exactly what would be written and where: the file that
+   showed the test command, the path, and the full content. It writes nothing.
+2. `lastmile init confirm` writes exactly that preview, then reads the file back
+   and shows it.
+
+The preview reads a short table at the repository root:
 
 | Found | `test` |
 |---|---|
-| A `.sln`, `.slnx`, `.csproj` or `.fsproj` | `dotnet test` |
+| Exactly one `.sln` or `.slnx`, or no solution and exactly one `.csproj` or `.fsproj` | `dotnet test` |
 | A `test` script in `package.json` (not npm's placeholder) | `npm test` |
-| A `test:` target in the `Makefile` | `make test` |
+| A `test:` rule in the `Makefile` (not a `test :=` variable) | `make test` |
 | `go.mod` | `go test ./...` |
 | `Cargo.toml` | `cargo test` |
 | `pytest.ini`, or `[tool.pytest` in `pyproject.toml` | `python -m pytest` |
 
 It writes `artifact: []`, because what your users receive is yours to name. It
-never overwrites an existing file. It does not write:
+never overwrites a file, including one made between the preview and the
+confirm. It does not write:
 
 - outside a git repository;
 - where git would ignore the file;
 - when nothing was detected;
-- when `LASTMILE_DISABLE` includes `init`.
+- when `LASTMILE_DISABLE` includes `init`, which also stops the session-start
+  proposal.
 
 The file is left untracked for you to commit with your next change, because it
 is real configuration and the commit is yours.
@@ -186,8 +226,9 @@ the model never sees it.
 |---|---|
 | `lastmile status` | Shows each repository's verify state and what has not run since the last change, a pending split approval, and where the decision log is |
 | `lastmile split ok` | Approves the next branch, issue or pull request in the repository last refused, within the next turn |
-| `lastmile init` | Writes `.lastmile.json` (above) |
-| `lastmile off` | Switches every lastmile hook off for this session |
+| `lastmile init` | Shows the `.lastmile.json` it would write, and where (above) |
+| `lastmile init confirm` | Writes the file that `lastmile init` showed |
+| `lastmile off` | Switches every lastmile hook off for this session (the prompt hook still reads your commands, so `lastmile reset` works) |
 | `lastmile reset` | Clears this session's state and switches the hooks back on |
 
 ## Hooks and switches
@@ -196,19 +237,19 @@ the model never sees it.
 |---|---|---|
 | `gate` | PreToolUse | Denies a new branch, issue or pull request beside open work |
 | `record` | PostToolUse | Records successful, unmasked runs of `.lastmile.json` commands |
-| `stop` | Stop, SubagentStop | Blocks once a turn when the tree changed and those commands have not run since |
+| `stop` | Stop | Blocks a main-session turn once when the tree changed and those commands have not run since |
 | `session` | SessionStart | Injects the core, and proposes `lastmile init` |
 | `subagent` | SubagentStart | Injects the core into each subagent |
-| `prompt` | UserPromptSubmit | Counts turns, and consumes your commands |
-| `init` | (none) | The `lastmile init` proposal and command |
+| `prompt` | UserPromptSubmit | Counts turns, takes each configured repository's starting tree, and consumes your commands |
+| `init` | (none) | The `lastmile init` proposal, preview and confirm |
 
 Set these in the environment you start Claude Code from, so the model cannot
 change them:
 
 | Variable | Effect |
 |---|---|
-| `LASTMILE_GATE=remind` | Denials and blocks become context only |
-| `LASTMILE_GATE=off` | Every lastmile hook exits at once |
+| `LASTMILE_GATE=remind` | Denials become context only; the end-of-turn block becomes a message to you |
+| `LASTMILE_GATE=off` | Every lastmile hook exits as soon as it starts (when `node` is missing, nothing starts; see Install) |
 | `LASTMILE_DISABLE=<ids>` | A comma-separated list of hook ids to switch off, for example `stop,init` |
 | `LASTMILE_SUBAGENT_CREATE=allow` | Subagents may create branches, issues and pull requests (worktree workers) |
 
@@ -229,7 +270,7 @@ lastmile depends on nothing from ECC, and they coexist:
 | `/santa-loop`, `/loop-start` (push, PR) | The same rules | The same |
 | `/orchestrate-worktrees` | Its Node script creates the worker branches itself, which the gate never sees. Workers run as separate sessions under the main-session rule. | Nothing; set `LASTMILE_SUBAGENT_CREATE=allow` only if Agent-tool subagents must branch |
 | `/plan`, `/prp-*` writing `.claude/plans`, `.claude/PRPs`, `.claude/prds` | Left out of the fingerprint, so they never make evidence stale | Nothing |
-| ECC's `Stop` hooks (hookify, plan canvas, session summary) | Blocks once a turn with a short, self-contained reason. When another hook has already continued the turn, it adds context instead of a second block. | Nothing |
+| ECC's `Stop` hooks (hookify, plan canvas, session summary) | Blocks at most once a turn, with a short, self-contained reason. When another hook has already continued the turn (`stop_hook_active`), it does nothing. | Nothing |
 | ECC's `block-no-verify` | Not duplicated | Nothing |
 
 ## What is not enforced, and the known ways round
@@ -244,7 +285,10 @@ These stay with the text, because only judgement can apply them:
 Ways round that remain, so you can watch for them:
 
 - **Commands the tokenizer cannot see:** a script file, `python -c "subprocess.run([...])"`,
-  `git push origin HEAD:refs/heads/new`, or an issue made with `curl`.
+  `git push origin HEAD:refs/heads/new`, a git alias (`git -c alias.nb="switch -c" nb x`),
+  `Start-Process git -ArgumentList …`, or an issue made with `curl`.
+- **Open GitLab merge requests** are not open work (above); on GitLab only the
+  current branch's unpushed commits count.
 - **A command line the tokenizer cannot parse** passes, unless it is recognised as a creation.
 - **Weak evidence:** a configured command that runs nothing meaningful.
 - **Untracked build output** that is not gitignored changes the fingerprint
@@ -253,7 +297,9 @@ Ways round that remain, so you can watch for them:
   in a configured repository the session has not touched, is missed.
 - **The model can edit or delete the state files** in the plugin data
   directory. Nothing guards them; such a write is visible in the transcript.
-- **Once per turn:** after one block and one context note, the turn may end.
+- **Once per turn:** after one block, the turn may end without the runs.
+- **Subagents' turns are not checked on their own:** a subagent's unverified
+  edit is caught when the main turn ends, not when the subagent reports.
 
 ## What it does
 
