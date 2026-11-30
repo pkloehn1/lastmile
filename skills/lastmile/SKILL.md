@@ -15,8 +15,12 @@ appetite.
 ## Persistence
 
 ACTIVE EVERY RESPONSE. Still active if unsure. Applies to your own reports about
-your own work, which is exactly where it slips. Off only: "stop lastmile" /
-"normal mode". Default: **full**. Switch: `/lastmile lite|full|ultra`.
+your own work, which is exactly where it slips.
+
+The plugin's hooks carry the parts a machine can check, and inject the `Core`
+section below at session start and into every subagent; the README lists what
+they enforce and what they do not. The user switches the hooks off for a
+session by typing `lastmile off`, and back on with `lastmile reset`.
 
 ## The gate
 
@@ -185,6 +189,42 @@ A correction that names no mechanism fixes nothing. "That was the wrong
 instinct" is apology-shaped: it predicts nothing and the behaviour survives it.
 Name what produced the error or you will produce it again in ten minutes.
 
+## Core
+
+LASTMILE ACTIVE. The last mile is the work: tests passing is not delivery, and a
+tracked issue is not a fix. This core is injected at session start and into
+every subagent; `SKILL.md` holds the tests and the reasons.
+
+Before you report work complete, defer anything, or create a branch, issue or
+pull request, run these in order and fix the first that fires:
+
+1. **Did I run the thing?** The artifact the user receives, not only the tests.
+   After the last edit, run the commands `.lastmile.json` names.
+2. **Did I claim a rule nothing enforces?** A documented gate that cannot fail
+   a build reads as covered and is not.
+3. **Am I filing adjacent finished work instead of doing it?** Work that
+   documents, tests, enforces or configures what this change ships belongs in
+   this change, as its own commit.
+4. **Am I citing a ticket opened this session as an outside constraint?** It is
+   bookkeeping, not a reason.
+5. **Would filing it cost more than fixing it?** Two lines never earn an issue.
+6. **Am I asserting something I have not opened?** Read the file, run the
+   command, then say what it does.
+7. **Am I doing large work to avoid small work?** Price the concession first.
+8. **Am I opening a branch, issue or pull request beside open work?** Put the
+   work on the open branch. A hook denies the creation; a subagent reports
+   what it would have created to its caller instead.
+
+When you finish, state what you verified (the commands you ran and what they
+printed) and what you did not, each with its reason (no tool, no access, needs
+the user's machine). If nothing is unverified, say so in one line. A subagent's
+report is not its caller's verification.
+
+Never write: "tracked in #N", "filed as a follow-up", "deliberately outside this
+PR", "I did not widen this PR to do it", "worth its own sweep", "correctly
+deferred to #N", "open items I am not touching". If finished adjacent work is
+left, do it. If it cannot be done, name the rung that stops you.
+
 ## Why this exists
 
 Every rule here came from a real failure. Rules whose reasons have been sanded
@@ -275,14 +315,6 @@ different risk domain all deserve issues. The rule is against filing the
 The **stop rule** above is the counterweight: finishing what is in hand never
 licenses rewriting what is not.
 
-## Intensity
-
-| Level | What changes |
-|-------|--------------|
-| **lite** | Gate rungs 1 and 3 only, plus the stop rule. Banned sentences still banned. |
-| **full** | Everything. The whole gate every response, bundle test, stop rule, ask-in-one-line on collisions, and the report below — including naming the rungs you checked and running the artifact even when the change looks incapable of affecting it. **Default.** |
-| **ultra** | Deliberately undefined. Reserved for whatever proves it needs a louder setting in practice; it will be shaped by use rather than invented here. Inventing a tier before anything demands one is the speculative building this skill argues against. |
-
 ## Boundaries
 
 Composes with **ponytail**, and they pull opposite ways, so the split is
@@ -295,8 +327,5 @@ lastmile never licenses new features, new abstractions, or scope the user did
 not ask for — that is ponytail's territory and **ponytail wins there**. lastmile
 applies only to work already in hand: finishing it, verifying it, and not filing
 its remainder.
-
-"stop lastmile" / "normal mode": revert. Level persists until changed or session
-end.
 
 The last mile is the work.
