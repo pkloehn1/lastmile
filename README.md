@@ -92,10 +92,11 @@ glab api -X GET projects/:fullpath/merge_requests -f state=opened -f scope=creat
 ```
 
 That call runs in the repository, so `glab` fills in `:fullpath` and the host
-from the remote. Anything else uses `gh`, as before: `github.com` and its
-subdomains, no origin, a local path, or a dotless host (an SSH alias, or a
-GitLab on `localhost`). Each command makes one call to one of the two, under
-the same 10-second deadline.
+from the remote. `github.com` and its subdomains, a GitHub slug named with
+`-R` or a GitHub MCP tool, and a dotless host (an SSH alias, or a GitLab on
+`localhost`) use `gh`. A repository with no origin, or with a local-path or
+`file://` origin, makes no forge call. Each command makes at most one call to
+one of the two, under the same 10-second deadline.
 
 The `glab` form comes from the installed binary's own help (glab 1.133.0):
 - `glab api` documents `-X GET` with `-f` fields as query parameters, and the
@@ -107,10 +108,21 @@ The `state=opened` and `scope=created_by_me` parameters, and the `iid`, `title`
 and `source_branch` fields, are from GitLab's REST documentation. The hook was
 tested against a fake `glab`, not against a live GitLab.
 
-When `glab` is missing, not signed in, slow or failing, only the current
-branch's unpushed commits count there, as when `gh` fails. A GitHub Enterprise
-host is not `github.com`, so it is read with `glab`, which fails, and only its
-unpushed commits count. Other forges on a dotted host take the same path.
+A read that fails denies the creation, because open work the gate cannot see is
+not taken to be none. That covers a CLI that is missing, not signed in, timed
+out, answering with an HTTP error, or printing something other than JSON. The
+reason names the tool and the fix: `glab auth login --hostname <host>` or
+`gh auth login`, or install the tool. Both ways past a denial work as for open
+work:
+- `LASTMILE_SPLIT=1` turns it into a prompt for you;
+- `lastmile split ok` passes the next creation.
+
+A subagent is denied with no override. A pull or merge request for the current
+branch is denied too while the read fails: the read is what shows whether
+another one is open, and an unsigned `gh` or `glab` could not create it anyway.
+
+A GitHub Enterprise host is not `github.com`, so it is read with `glab`, which
+fails there and denies. So does any other forge on a dotted host.
 
 Old local branches and backup branches are not open work. A branch that already
 exists, such as with `git checkout -B main origin/main`, creates nothing.
@@ -142,8 +154,8 @@ every failure lets the call through with a visible message:
 - an input over 8 MB;
 - a missing `node`.
 
-The gate answers within 10 seconds. A `gh` that hangs is cut off, and the gate
-answers from local state, saying so.
+The gate answers within 10 seconds. A `gh` or `glab` that hangs is cut off,
+and the creation is denied with the sign-in line, as for any failed read.
 
 ### No end of turn with unverified changes (`record`, `stop`)
 
@@ -316,9 +328,12 @@ Ways round that remain, so you can watch for them:
   `git push origin HEAD:refs/heads/new`, a git alias (`git -c alias.nb="switch -c" nb x`),
   `Start-Process git -ArgumentList …`, or an issue made with `curl`.
 - **GitHub Enterprise and other forges on their own host** are read with
-  `glab` (above), which fails there, so only unpushed commits count.
+  `glab` (above), which fails there, so every creation is denied until you use
+  an override.
 - **A GitLab on a dotless host,** such as `localhost`, is read with `gh`, which
-  fails there, so only unpushed commits count.
+  fails there with the same result.
+- **A repository with no origin, or a local-path origin,** makes no forge call,
+  so only its unpushed commits count.
 - **PowerShell subexpressions inside double quotes,** such as
   `Write-Host "$(git switch -c x)"`, are not read. Nor is a Bash substitution
   inside double quotes that cannot be parsed.

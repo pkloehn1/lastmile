@@ -611,20 +611,26 @@ function listGitLab(repo, remaining) {
     ({ branch: mergeRequest.source_branch, reference: `MR !${mergeRequest.iid}`, title: mergeRequest.title })) };
 }
 
-// Open pull requests of yours (one gh call), plus the current branch's unpushed commits.
+// Open pull or merge requests of yours (one forge call), plus the current branch's unpushed commits, and the
+// line to show when the forge could not be read.
 function openWork(creation, repo, startedAt) {
   const remaining = () => DEADLINE_MILLISECONDS - (Date.now() - startedAt);
   const items = [];
-  const notes = [];
+  let unread = '';
   const currentBranch = repo ? git(repo, ['symbolic-ref', '-q', '--short', 'HEAD'], remaining()).output.trim() : '';
   const originUrl = repo ? git(repo, ['remote', 'get-url', 'origin'], remaining()).output.trim().toLowerCase() : '';
-  // One forge call per command. GitLab through glab when origin names a host other than github.com (a dotted host
-  // name: local paths, file:// and dotless SSH aliases do not count); otherwise GitHub through gh, as before.
-  // Either fails quietly where the CLI is missing or not signed in.
+  // One forge call per command. GitLab through glab when origin names a host other than github.com or its
+  // subdomains (a dotted host name); otherwise GitHub through gh. No call at all with no origin or a local-path
+  // origin. A read that fails denies: open work it cannot see is not taken to be none.
   const host = remoteHost(originUrl);
+  const localOrigin = !originUrl || /^(?:file:|[a-z]:[\\/]|\/|\.{1,2}[\\/]|\\\\)/.test(originUrl);
   const onGitHub = Boolean(creation.repoSlug) || !host.includes('.') || /(^|\.)github\.com$/.test(host);
-  const listed = onGitHub ? listGitHub(creation, repo, remaining) : listGitLab(repo, remaining);
-  if (!listed.requests) notes.push(`open ${listed.label} could not be read with ${listed.tool}, so only the current branch was checked`);
+  let listed = { requests: [] };
+  if (creation.repoSlug || !localOrigin) listed = onGitHub ? listGitHub(creation, repo, remaining) : listGitLab(repo, remaining);
+  if (!listed.requests) {
+    const signIn = listed.tool === 'glab' ? `glab auth login --hostname ${host}` : 'gh auth login';
+    unread = `- open ${listed.label} could not be read with ${listed.tool}: sign in with \`${signIn}\` (or install ${listed.tool}), then retry`;
+  }
   for (const request of listed.requests || []) {
     if (creation.kind === 'pull request' && request.branch === currentBranch) continue;
     items.push(`- ${request.branch} (${request.reference}: ${request.title || ''})`);
@@ -646,7 +652,7 @@ function openWork(creation, repo, startedAt) {
       items.push(`- ${currentBranch} (current branch, ${ahead} unpushed commit${ahead === 1 ? '' : 's'})`);
     }
   }
-  return { items, notes };
+  return { items, unread };
 }
 
 function preToolAnswer(decision, reason) {
@@ -678,10 +684,10 @@ function decide(hookPayload, sessionId, creations) {
     if (named && repo && git(repo, ['rev-parse', '-q', '--verify', `refs/heads/${creation.branchName}`]).status === 0) continue;
     const checkKey = `${repo}|${creation.repoSlug}|${creation.kind === 'pull request'}`;
     if (!checked.has(checkKey)) checked.set(checkKey, openWork(creation, repo, startedAt));
-    const { items, notes } = checked.get(checkKey);
-    if (!items.length) continue;
+    const { items, unread } = checked.get(checkKey);
+    if (!items.length && !unread) continue;
     const where = creation.repoSlug || repo || 'this repository';
-    const listing = [...items, ...notes.map((note) => `Note: ${note}.`)].join('\n');
+    const listing = [...items, unread].filter(Boolean).join('\n');
     const state = loadState(sessionId);
     if (agentId) {
       if (String(process.env.LASTMILE_SUBAGENT_CREATE || '').trim().toLowerCase() === 'allow') continue;
@@ -702,12 +708,16 @@ function decide(hookPayload, sessionId, creations) {
     }
     updateState(sessionId, (latest) => { latest.last_denied = where; });
     logDecision(sessionId, { decision: 'deny', repo: where, kind: creation.kind });
+    const override = 'To create it anyway: re-send the command prefixed with LASTMILE_SPLIT=1 (PowerShell: $env:LASTMILE_SPLIT=1;) '
+      + 'and the user is asked, or the user types: lastmile split ok';
+    if (!items.length) {
+      return preToolAnswer('deny', `lastmile: this ${creation.kind} in ${where} is not created, because its open work could not `
+        + `be read:\n${listing}\n${override}`);
+    }
     const firstBranch = items[0].slice(2).split(' (')[0];
     return preToolAnswer('deny', `lastmile: ${where} already has open work, so this ${creation.kind} is not created:\n${listing}\n`
       + 'Bundle test: work that documents, tests, enforces or configures what an open branch ships goes on that branch as its '
-      + `own commit, naming its issue (git switch ${firstBranch}). Two lines never earn an issue.\nTo create it anyway: `
-      + 're-send the command prefixed with LASTMILE_SPLIT=1 (PowerShell: $env:LASTMILE_SPLIT=1;) and the user is asked, or '
-      + 'the user types: lastmile split ok');
+      + `own commit, naming its issue (git switch ${firstBranch}). Two lines never earn an issue.\n${override}`);
   }
   return null;
 }

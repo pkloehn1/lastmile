@@ -19,6 +19,7 @@ const FAKE_FORGE = [
   "const answer = JSON.parse(fileSystem.readFileSync(__filename + '.json', 'utf8'));",
   'if (answer && answer.sleep) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, answer.sleep); process.stdout.write("[]"); }',
   'else if (answer && answer.error) { process.stderr.write(answer.error); process.exit(1); }',
+  'else if (answer && answer.text) process.stdout.write(answer.text);',
   'else if (answer === null) process.exit(1);',
   'else process.stdout.write(JSON.stringify(answer));',
 ].join('\n');
@@ -63,7 +64,13 @@ function makeRepo(name) {
   fileSystem.writeFileSync(pathTools.join(work, '.gitignore'), 'build/\n');
   for (const gitArguments of [['add', '-A'], ['commit', '-m', 'initial'], ['remote', 'add', 'origin', remote],
     ['push', '-u', 'origin', 'main'], ['remote', 'set-head', 'origin', 'main']]) gitIn(work, ...gitArguments);
+  // A GitHub origin after the push, so the gate asks the fake gh; a local-path origin makes no forge call.
+  gitIn(work, 'remote', 'set-url', 'origin', githubOrigin(name));
   return work;
+}
+
+function githubOrigin(name) {
+  return `https://github.com/lastmile-test/${name.replace(/\s/g, '-')}.git`;
 }
 
 function addBranch(repo, branchName, stayOnIt = false) {
@@ -190,7 +197,7 @@ test('open work is your open pull requests plus the current branch’s unpushed 
   for (let index = 0; index < 3; index += 1) addBranch(quiet, `old/stale-${index}`);
   addBranch(quiet, 'keep/281-after-data-version');
   assert.equal(gateOn("gh issue create -t 'unrelated bug'", quiet), 'silent', 'stale and backup branches are not open work');
-  gitIn(quiet, 'fetch', 'origin', 'main:review-copy');
+  gitIn(quiet, 'fetch', pathTools.join(scratch, 'quiet.git'), 'main:review-copy');
   assert.equal(gateOn('gh issue create -t x', quiet), 'silent', 'a fetched copy locks nothing');
   const ahead = makeRepo('ahead');
   addBranch(ahead, 'work/current', true);
@@ -246,16 +253,11 @@ test('GitLab: your open merge requests are open work, read with one glab call; G
   setGlab([{ iid: 4, source_branch: 'feat/mine', title: 'This branch' }]);
   assert.equal(gateOn('glab mr create --fill', gitlab), 'silent', "the current branch's own merge request is not a second piece of work");
   gitIn(gitlab, 'switch', 'main');
-  setGlab({ error: 'glab: To get started with GitLab CLI, please run: glab auth login\n' });
-  assert.equal(gateOn('git switch -c x', gitlab), 'silent', 'an unauthenticated glab changes nothing');
-  setGlab({ sleep: 30000 });
-  const started = Date.now();
-  const slow = runHook('gate', { session_id: 'gitlab-slow', tool_name: 'Bash', tool_input: { command: 'git switch -c x' }, cwd: gitlab }, { LASTMILE_DEADLINE_MS: '3000' });
-  assert.ok(Date.now() - started < 9000, 'a hanging glab is cut at the deadline');
-  assert.equal(slow.stdout, '');
   takeCalls(fakeGlab);
   setGlab([{ iid: 3, source_branch: 'feat/mr', title: 'Open MR' }]);
-  assert.equal(gateOn('git switch -c x', busy), 'deny', 'a local-path origin is read with gh');
+  gitIn(busy, 'remote', 'set-url', 'origin', pathTools.join(scratch, 'busy repo.git'));
+  assert.equal(gateOn('git switch -c x', busy), 'silent', 'a local-path origin makes no forge call');
+  assert.deepEqual([takeCalls(fakeGh), takeCalls(fakeGlab)], [[], []]);
   gitIn(busy, 'remote', 'set-url', 'origin', 'https://github.com/o/r.git');
   assert.equal(gateOn('git switch -c x', busy), 'deny');
   assert.deepEqual(takeCalls(fakeGlab), [], 'a GitHub remote never calls glab');
@@ -264,7 +266,52 @@ test('GitLab: your open merge requests are open work, read with one glab call; G
   gateOn('gh issue create -t x', busy);
   assert.equal(takeCalls(fakeGh).length, 1, "GitHub's SSH-over-443 host is GitHub (review 3)");
   assert.deepEqual(takeCalls(fakeGlab), []);
-  gitIn(busy, 'remote', 'set-url', 'origin', pathTools.join(scratch, 'busy repo.git'));
+  gitIn(busy, 'remote', 'set-url', 'origin', githubOrigin('busy repo'));
+  setGlab([]);
+});
+
+test('an unreadable forge denies the creation, with the sign-in line, and both overrides pass', () => {
+  const gitlab = pathTools.join(scratch, 'gitlab-remote');
+  const github = makeRepo('github-unread');
+  const missingTool = pathTools.join(scratch, 'no-such-forge-cli');
+  const failures = [
+    ['not signed in', { error: 'none of the git remotes configured for this repository point to a known GitLab host. Please use `glab auth login`\n' }],
+    ['an HTTP error', { error: 'HTTP 500: Internal Server Error\n' }],
+    ['non-JSON output', { text: 'not json' }],
+  ];
+  for (const [forge, repo, setAnswer, signIn, variable, fakeScript] of [
+    ['glab', gitlab, setGlab, 'glab auth login --hostname gitlab.example.invalid', 'LASTMILE_GLAB', fakeGlab],
+    ['gh', github, setGh, 'gh auth login', 'LASTMILE_GH', fakeGh]]) {
+    for (const [failure, answer] of failures) {
+      setAnswer(answer);
+      const denial = lastmile.gate({ session_id: `unread-${forge}`, tool_name: 'Bash', tool_input: { command: 'git switch -c x' }, cwd: repo });
+      assert.equal(outcome(denial), 'deny', `${forge}: ${failure}`);
+      assert.ok(denial.hookSpecificOutput.permissionDecisionReason.includes(`could not be read with ${forge}: sign in with \`${signIn}\``), `${forge}: ${failure}`);
+    }
+    process.env[variable] = missingTool;
+    assert.equal(gateOn('git switch -c x', repo), 'deny', `${forge}: missing binary`);
+    process.env[variable] = fakeScript;
+    setAnswer({ sleep: 30000 });
+    const started = Date.now();
+    const slow = runHook('gate', { session_id: `slow-${forge}`, tool_name: 'Bash', tool_input: { command: 'git switch -c x' }, cwd: repo }, { LASTMILE_DEADLINE_MS: '3000' });
+    assert.ok(Date.now() - started < 9000 && slow.stdout.includes(signIn), `${forge}: a hanging read is cut at the deadline and denies`);
+    setAnswer(null);
+    assert.equal(gateOn('LASTMILE_SPLIT=1 git switch -c x', repo), 'ask', `${forge}: the re-sent command asks the user`);
+    lastmile.gate({ session_id: `over-${forge}`, tool_name: 'Bash', tool_input: { command: 'git switch -c x' }, cwd: repo });
+    lastmile.prompt({ session_id: `over-${forge}`, prompt: 'lastmile split ok', cwd: repo });
+    assert.equal(gateOn('git switch -c x', repo, 'Bash', { session_id: `over-${forge}` }), 'silent', `${forge}: lastmile split ok passes`);
+    assert.equal(gateOn('git switch -c x', repo, 'Bash', { agent_id: 'worker' }), 'deny', `${forge}: subagents have no override`);
+    process.env.LASTMILE_GATE = 'remind';
+    assert.equal(gateOn('git switch -c x', repo), 'context', `${forge}: remind mode gives context`);
+    delete process.env.LASTMILE_GATE;
+    setAnswer([]);
+  }
+  const noRemote = pathTools.join(scratch, 'no-remote');
+  setGh(null);
+  setGlab(null);
+  gitIn(noRemote, 'switch', 'main');
+  assert.equal(gateOn('git switch -c y', noRemote), 'silent', 'no remote: no forge call, nothing denied');
+  setGh([]);
   setGlab([]);
 });
 
@@ -342,9 +389,11 @@ test('a hanging gh is cut at the deadline, and four creations share one gh call'
   assert.match(slow.stdout, /could not be read with gh/);
   const fresh = makeRepo('fresh');
   started = Date.now();
+  takeCalls(fakeGh);
   const many = runHook('gate', { session_id: 'slow', tool_name: 'Bash', tool_input: { command: 'git switch -c a && git switch -c b && git switch -c c && git switch -c d' }, cwd: fresh }, { LASTMILE_DEADLINE_MS: '3000' });
-  assert.ok(Date.now() - started < 9000);
-  assert.equal(many.stdout, '');
+  assert.ok(Date.now() - started < 9000, 'four creations answered inside one deadline');
+  assert.match(many.stdout, /could not be read with gh/, 'an unread forge denies');
+  assert.equal(takeCalls(fakeGh).length, 1, 'one gh call for four creations');
   setGh([]);
 });
 
