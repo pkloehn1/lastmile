@@ -582,6 +582,59 @@ test('the core: under the hook-output cap, with a visible cut when too long, and
   assert.equal(lastmile.session({ cwd: scratch }).hookSpecificOutput.hookEventName, 'SessionStart');
 });
 
+test('the core carries the report rule and every banned sentence, and session start injects the same text as a subagent', () => {
+  const flat = lastmile.skillCore().replace(/\s+/g, ' ');
+  for (const reportRule of ['state what you verified (the commands you ran and what they printed) and what you did not, each with its reason',
+    'If nothing is unverified, say so in one line.', "A subagent's report is not its caller's verification."]) {
+    assert.ok(flat.includes(reportRule), reportRule);
+  }
+  for (const banned of ['tracked in #N', 'filed as a follow-up', 'deliberately outside this PR', 'I did not widen this PR to do it',
+    'worth its own sweep', 'correctly deferred to #N', 'open items I am not touching']) {
+    assert.ok(flat.includes(`"${banned}"`), `banned: ${banned}`);
+  }
+  const outsideGit = fileSystem.mkdtempSync(pathTools.join(operatingSystem.tmpdir(), 'lastmile-nogit-'));
+  const started = lastmile.session({ session_id: 'inject', cwd: outsideGit, source: 'startup' });
+  fileSystem.rmSync(outsideGit, { recursive: true, force: true });
+  assert.equal(started.hookSpecificOutput.additionalContext, lastmile.subagent({ session_id: 'inject' }).hookSpecificOutput.additionalContext,
+    'SessionStart and SubagentStart inject the same core');
+  assert.ok(started.hookSpecificOutput.additionalContext.startsWith('## Core'));
+});
+
+test('state lives under the plugin data directory, and session files older than 14 days are pruned', () => {
+  const sessions = pathTools.join(process.env.CLAUDE_PLUGIN_DATA, 'sessions');
+  lastmile.prompt({ session_id: 'where-state', prompt: 'go', cwd: scratch });
+  assert.ok(fileSystem.existsSync(pathTools.join(sessions, 'where-state.json')), 'the state file is under CLAUDE_PLUGIN_DATA/sessions');
+  const old = pathTools.join(sessions, 'old-session.json');
+  const recent = pathTools.join(sessions, 'recent-session.json');
+  fileSystem.writeFileSync(old, '{}');
+  fileSystem.writeFileSync(recent, '{}');
+  const fifteenDaysAgo = new Date(Date.now() - 15 * 86400000);
+  const thirteenDaysAgo = new Date(Date.now() - 13 * 86400000);
+  fileSystem.utimesSync(old, fifteenDaysAgo, fifteenDaysAgo);
+  fileSystem.utimesSync(recent, thirteenDaysAgo, thirteenDaysAgo);
+  lastmile.prompt({ session_id: 'where-state', prompt: 'go on', cwd: scratch });
+  assert.ok(!fileSystem.existsSync(old), 'older than 14 days: pruned at the next prompt');
+  assert.ok(fileSystem.existsSync(recent), 'younger than 14 days: kept');
+});
+
+test('remind mode turns the end-of-turn block into a message to the user', () => {
+  const work = makeRepo('remind-stop');
+  fileSystem.writeFileSync(pathTools.join(work, '.lastmile.json'), JSON.stringify({ test: ['make test'] }));
+  gitIn(work, 'add', '-A');
+  gitIn(work, 'commit', '-m', 'configure');
+  process.env.LASTMILE_GATE = 'remind';
+  try {
+    lastmile.prompt({ session_id: 'remind-stop', prompt: 'go', cwd: work });
+    fileSystem.writeFileSync(pathTools.join(work, 'src.txt'), 'edit\n');
+    lastmile.record({ session_id: 'remind-stop', hook_event_name: 'PostToolUse', tool_name: 'Write', cwd: work, tool_input: { file_path: pathTools.join(work, 'src.txt') } });
+    const reminded = lastmile.stop({ session_id: 'remind-stop', hook_event_name: 'Stop', cwd: work });
+    assert.equal(reminded.decision, undefined, 'nothing is blocked');
+    assert.match(reminded.systemMessage, /^Not finished: files changed[\s\S]*^ {6}make test$/m);
+  } finally {
+    delete process.env.LASTMILE_GATE;
+  }
+});
+
 test('user commands are matched as the whole prompt only', () => {
   const status = lastmile.prompt({ session_id: 'cmd', prompt: '  Lastmile Status.  ' });
   assert.equal(outcome(status), 'block');
@@ -755,8 +808,11 @@ test('control form: off, split and init-confirm are asked and applied only when 
   for (const mode of ['default', 'acceptEdits', 'plan', 'auto']) {
     assert.equal(outcome(lastmile.gate(toolPayload(controlForm('off'), 'loose-modes', { permission_mode: mode }))), 'ask', mode);
   }
-  assert.equal(gateOn('LASTMILE_SPLIT=1 git switch -c by-prefix', busy, 'Bash', { permission_mode: 'bypassPermissions' }), 'deny',
-    'the prefix is a loosening action too');
+  for (const mode of ['bypassPermissions', 'dontAsk', 'someNewMode', undefined]) {
+    assert.equal(gateOn('LASTMILE_SPLIT=1 git switch -c by-prefix', busy, 'Bash', { permission_mode: mode }), 'deny',
+      `the prefix is a loosening action too: ${mode}`);
+  }
+  assert.equal(gateOn('LASTMILE_SPLIT=1 git switch -c by-prefix', busy, 'Bash', { permission_mode: 'auto' }), 'ask', 'auto mode can prompt');
   const unknown = lastmile.gate(toolPayload(controlForm('disable'), 'loose'));
   assert.match(unknown.hookSpecificOutput.permissionDecisionReason, /no action "disable"\.\n\nValid actions:\n {2}status, init, on +sent at once\n {2}off, split, init-confirm +the user confirms each/);
   const noCallId = lastmile.gate({ ...toolPayload(controlForm('status'), 'loose'), tool_use_id: undefined });
@@ -883,6 +939,10 @@ test('wiring, metadata and README agree; no hook fails closed by configuration',
         assert.ok(lastmile.ROLES[roleName], roleName);
         assert.equal(handler.onFailure, undefined);
         assert.doesNotMatch(handler.command, /\$\{|&&|\|\||\$\(|;/, 'no shell constructs and no pasted plugin path');
+        assert.doesNotMatch(handler.command, /[A-Za-z]:[\\/]|(?:^|[\s"'(,])[\\/]|\.claude[\\/]plugins|lastmile[\\/]lastmile/,
+          'no absolute path and no plugin-root path written in');
+        assert.equal(handler.command, `node -e "require(require('path').join(process.env.CLAUDE_PLUGIN_ROOT,'hooks','lastmile.js')).main('${roleName}')"`,
+          'every hook starts through the one launcher, which finds the plugin from CLAUDE_PLUGIN_ROOT');
         wired.push(`${roleName}:${eventName}`);
       }
     }
