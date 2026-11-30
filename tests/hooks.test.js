@@ -88,7 +88,7 @@ function outcome(response) {
 }
 
 function gateOn(commandText, cwd, toolName = 'Bash', extra = {}) {
-  return outcome(lastmile.gate({ session_id: 'gate', tool_name: toolName, tool_input: { command: commandText }, cwd, ...extra }));
+  return outcome(lastmile.gate({ session_id: 'gate', tool_name: toolName, tool_input: { command: commandText }, cwd, permission_mode: 'default', ...extra }));
 }
 
 const LAUNCHER = JSON.parse(fileSystem.readFileSync(pathTools.join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks;
@@ -345,7 +345,7 @@ test('both override paths, the subagent rule and its switch', () => {
   const denial = lastmile.gate({ session_id: 'over', tool_name: 'Bash', tool_input: { command: 'git switch -c x' }, cwd: busy });
   const reason = denial.hookSpecificOutput.permissionDecisionReason;
   assert.match(reason, /PR #7: Open thing/);
-  assert.ok(reason.split('\n').some((line) => line.includes('LASTMILE_SPLIT=1') && line.includes('lastmile split ok')), 'both overrides on one line');
+  assert.ok(reason.split('\n').some((line) => line.includes('LASTMILE_SPLIT=1') && line.includes('/lastmile:split')), 'both overrides on one line');
   assert.equal(gateOn('LASTMILE_SPLIT=1 git switch -c x', busy), 'ask');
   assert.equal(gateOn('$env:LASTMILE_SPLIT=1; gh issue create -t x', busy, 'PowerShell'), 'ask');
   lastmile.prompt({ session_id: 'over', prompt: 'lastmile split ok', cwd: busy });
@@ -513,13 +513,13 @@ test('installer: proposes at session start, previews on lastmile init, writes on
   fileSystem.writeFileSync(pathTools.join(dotnet, 'Tool.sln'), '');
   const configFile = pathTools.join(dotnet, '.lastmile.json');
   const started = lastmile.session({ cwd: dotnet, source: 'startup' });
-  assert.match(started.systemMessage, /lastmile init/);
+  assert.match(started.systemMessage, /Type \/lastmile:init /, 'the slash command is named first');
   assert.ok(!fileSystem.existsSync(configFile), 'session start writes nothing');
-  assert.match(lastmile.prompt({ session_id: 'init', prompt: 'lastmile init confirm', cwd: dotnet }).reason, /Type lastmile init first/);
+  assert.match(lastmile.prompt({ session_id: 'init', prompt: 'lastmile init confirm', cwd: dotnet }).reason, /Type \/lastmile:init first/);
   const preview = lastmile.prompt({ session_id: 'init', prompt: 'lastmile init', cwd: dotnet });
   assert.equal(outcome(preview), 'block');
   assert.ok(preview.reason.includes(configFile) && preview.reason.includes('Tool.sln') && preview.reason.includes('"artifact": []'), 'the preview shows the path, the evidence and the content');
-  assert.match(preview.reason, /lastmile init confirm/);
+  assert.match(preview.reason, /type \/lastmile:init-confirm\./);
   assert.ok(!fileSystem.existsSync(configFile), 'the preview writes nothing');
   const written = lastmile.prompt({ session_id: 'init', prompt: 'Lastmile init confirm.', cwd: dotnet });
   assert.match(written.reason, /^lastmile init confirm \(\d\d:\d\d:\d\d\): Written: /);
@@ -606,6 +606,166 @@ test('each typed-command answer echoes the command and the time, leads with the 
   assert.match(answer('lastmile split ok'), /Already approved at \d\d:\d\d:\d\d and used\. Nothing changed/, 'a resend after use within a minute grants nothing');
   assert.equal(gateOn('git switch -c second', busy, 'Bash', { session_id: 'echo' }), 'deny', 'so a second creation is still denied');
   assert.match(answer('lastmile init'), /^lastmile init \(\d\d:\d\d:\d\d\): Nothing (?:written yet|to write)/);
+});
+
+// Payloads in the shape of the hooks documentation's own input examples.
+const SCRIPT = pathTools.join(PLUGIN_ROOT, 'hooks', 'lastmile.js');
+let callNumber = 0;
+
+function expandPayload(action, sessionId, cwd = busy) {
+  return { session_id: sessionId, transcript_path: pathTools.join(scratch, 'transcript.jsonl'), cwd, permission_mode: 'default',
+    hook_event_name: 'UserPromptExpansion', expansion_type: 'slash_command', command_name: `lastmile:${action}`, command_args: '',
+    command_source: 'plugin', prompt: `/lastmile:${action}` };
+}
+
+function toolPayload(commandText, sessionId, extra = {}) {
+  callNumber += 1;
+  return { session_id: sessionId, transcript_path: pathTools.join(scratch, 'transcript.jsonl'), cwd: busy, permission_mode: 'default',
+    hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: commandText, description: 'lastmile control' },
+    tool_use_id: `toolu_${String(callNumber).padStart(6, '0')}`, ...extra };
+}
+
+// The PostToolUse payload for the same call, as Claude Code sends it once the call ran.
+function ranPayload(payload) {
+  return { ...payload, hook_event_name: 'PostToolUse', tool_response: { stdout: 'lastmile control', stderr: '', interrupted: false } };
+}
+
+const controlForm = (action) => `node "${SCRIPT}" control ${action}`;
+const contextOf = (response) => ((response || {}).hookSpecificOutput || {}).additionalContext || '';
+
+test('slash commands: /lastmile:<action> typed by the user is carried out by the expand hook, without a block', () => {
+  const off = lastmile.expand(expandPayload('off', 'slash'));
+  assert.equal(off.decision, undefined, 'nothing is blocked, so no "blocked by hook" label');
+  assert.match(contextOf(off), /^lastmile \/lastmile:off \(\d\d:\d\d:\d\d\): lastmile is OFF for this session\./);
+  assert.equal(lastmile.loadState('slash').off, true);
+  assert.match(contextOf(lastmile.expand(expandPayload('status', 'slash'))), /lastmile is OFF for this session/);
+  assert.match(contextOf(lastmile.expand(expandPayload('on', 'slash'))), /lastmile is ON again for this session/, 'on works while off');
+  assert.equal(lastmile.loadState('slash').off, undefined);
+  assert.match(contextOf(lastmile.expand(expandPayload('on', 'slash'))), /already ON\. Nothing changed/);
+  assert.match(contextOf(lastmile.expand(expandPayload('init-confirm', 'slash'))), /Nothing written: there is no preview/);
+  assert.match(contextOf(lastmile.expand(expandPayload('init', 'slash', quiet))), /Nothing (?:written yet|to write)/);
+  setGh(OPEN_PULL_REQUEST);
+  assert.equal(gateOn('git switch -c slash-split', busy, 'Bash', { session_id: 'slash' }), 'deny');
+  assert.match(contextOf(lastmile.expand(expandPayload('split', 'slash'))), /Approved: .* once\./);
+  assert.equal(gateOn('git switch -c slash-split', busy, 'Bash', { session_id: 'slash' }), 'silent', 'the one creation passes');
+  for (const other of ['ponytail:ponytail', 'lastmile:lastmile', 'lastmile:reset', 'lastmile:offx']) {
+    assert.equal(lastmile.expand({ ...expandPayload('off', 'slash'), command_name: other }), null, other);
+  }
+  const launched = runHook('expand', expandPayload('status', 'slash-launch'));
+  assert.match(JSON.parse(launched.stdout).hookSpecificOutput.additionalContext, /lastmile is ON/, 'the hooks.json command line runs it');
+});
+
+test('skill files: three the model may run, three only the user may, and the gate refuses the model those three', () => {
+  for (const action of ['status', 'init', 'on', 'off', 'split', 'init-confirm']) {
+    const skillText = fileSystem.readFileSync(pathTools.join(PLUGIN_ROOT, 'skills', action, 'SKILL.md'), 'utf8');
+    const userOnly = ['off', 'split', 'init-confirm'].includes(action);
+    assert.match(skillText, new RegExp(`^---\\nname: ${action}\\n`), `${action}: named for /lastmile:${action}`);
+    assert.equal(/^disable-model-invocation: true$/m.test(skillText), userOnly, `${action}: user-only is ${userOnly}`);
+    assert.equal(skillText.includes(`node "\${CLAUDE_PLUGIN_ROOT}/hooks/lastmile.js" control ${action}`), !userOnly,
+      `${action}: only the model-runnable skills carry the control form`);
+  }
+  for (const action of ['off', 'split', 'init-confirm']) {
+    const refusal = lastmile.gate({ ...toolPayload('', 'skill'), tool_name: 'Skill', tool_input: { skill: `lastmile:${action}` } });
+    assert.equal(outcome(refusal), 'deny', action);
+    assert.match(refusal.hookSpecificOutput.permissionDecisionReason, new RegExp(`/lastmile:${action} is the user's own command`));
+  }
+  assert.equal(outcome(lastmile.gate({ ...toolPayload('', 'skill'), tool_name: 'Skill', tool_input: { skill: 'lastmile:status' } })), 'silent');
+  assert.equal(outcome(lastmile.gate({ ...toolPayload('', 'skill'), tool_name: 'Skill', tool_input: { skill: 'ponytail:ponytail' } })), 'silent');
+});
+
+test('control form: read-only actions run at once, only as the whole command, and record applies only the call the gate answered (2a, 2b)', () => {
+  const status = toolPayload(controlForm('status'), 'ctl');
+  assert.equal(outcome(lastmile.gate(status)), 'allow');
+  assert.match(contextOf(lastmile.record(ranPayload(status))), /^lastmile status \(\d\d:\d\d:\d\d\): lastmile is ON for this session\./);
+  const substituted = toolPayload(`node "${PLUGIN_ROOT}/hooks/lastmile.js" control status`, 'ctl');
+  assert.equal(outcome(lastmile.gate(substituted)), 'allow', 'the path as a skill renders it, with a forward slash');
+  assert.equal(outcome(lastmile.gate(toolPayload(controlForm('init'), 'ctl', { tool_name: 'PowerShell' }))), 'allow', 'PowerShell too');
+  const copy = pathTools.join(scratch, 'lastmile.js');
+  fileSystem.copyFileSync(SCRIPT, copy);
+  const notTheForm = [
+    `${controlForm('status')} && echo done`, `${controlForm('status')}; rm -rf build`, `${controlForm('status')} | cat`,
+    `${controlForm('status')} > out.txt`, `echo $(${controlForm('status')})`, `node "${SCRIPT}" control $(whoami)`,
+    `node "$HOME/x/lastmile.js" control status`, `cd build && ${controlForm('status')}`, `node "${copy}" control status`,
+    `${controlForm('off')} && echo done`, `node "${SCRIPT}" control status --and-more`,
+  ];
+  for (const commandText of notTheForm) {
+    const payload = toolPayload(commandText, 'ctl-chained');
+    assert.equal(outcome(lastmile.gate(payload)), 'silent', `no gate answer, normal permissions apply: ${commandText}`);
+    assert.match(contextOf(lastmile.record(ranPayload(payload))), /^lastmile did nothing: .*whole command, alone/, `never silent: ${commandText}`);
+  }
+  assert.deepEqual(lastmile.loadState('ctl-chained').control_calls, undefined, 'nothing was registered');
+  assert.equal(lastmile.loadState('ctl-chained').off, undefined, 'a chained off changed nothing');
+  setGh(OPEN_PULL_REQUEST);
+  assert.equal(gateOn(`${controlForm('status')} && git switch -c hidden`, busy), 'deny', 'a creation chained to a control form is still checked');
+  lastmile.prompt({ session_id: 'ctl-off', prompt: 'lastmile off', cwd: busy });
+  const backOn = toolPayload(controlForm('on'), 'ctl-off');
+  assert.equal(outcome(lastmile.gate(backOn)), 'allow', 'on is answered while lastmile is off');
+  assert.match(contextOf(lastmile.record(ranPayload(backOn))), /lastmile is ON again/);
+  assert.equal(lastmile.loadState('ctl-off').off, undefined);
+});
+
+test('control form: off, split and init-confirm are asked and applied only when confirmed; refused to subagents, where no prompt reaches the user, and for unknown actions (2c, 2d, 2e)', () => {
+  const off = toolPayload(controlForm('off'), 'loose');
+  const asked = lastmile.gate(off);
+  assert.equal(outcome(asked), 'ask');
+  assert.match(asked.hookSpecificOutput.permissionDecisionReason, /^lastmile: switch lastmile OFF for this session\?\n.*Approve only if you asked for it/);
+  assert.equal(lastmile.loadState('loose').off, undefined, 'asking changes nothing: a No never reaches record');
+  const otherCall = toolPayload(controlForm('off'), 'loose');
+  assert.match(contextOf(lastmile.record(ranPayload(otherCall))), /lastmile did nothing/, 'a call the gate never answered applies nothing');
+  assert.equal(lastmile.loadState('loose').off, undefined);
+  assert.match(contextOf(lastmile.record(ranPayload(off))), /^lastmile off \(\d\d:\d\d:\d\d\): lastmile is OFF/);
+  assert.equal(lastmile.loadState('loose').off, true);
+  assert.match(contextOf(lastmile.record(ranPayload(off))), /lastmile did nothing/, 'the same confirmation is not applied twice');
+
+  setGh(OPEN_PULL_REQUEST);
+  assert.equal(gateOn('git switch -c loose-split', busy, 'Bash', { session_id: 'loose-split' }), 'deny');
+  const split = toolPayload(controlForm('split'), 'loose-split');
+  assert.match(lastmile.gate(split).hookSpecificOutput.permissionDecisionReason, /let one new branch, issue or pull request through beside open work in .*busy repo/);
+  lastmile.record(ranPayload(split));
+  assert.equal(gateOn('git switch -c loose-split', busy, 'Bash', { session_id: 'loose-split' }), 'silent');
+  assert.equal(gateOn('git switch -c loose-split-2', busy, 'Bash', { session_id: 'loose-split' }), 'deny', 'one creation only');
+
+  const initRepo = makeRepo('nl-init');
+  fileSystem.writeFileSync(pathTools.join(initRepo, 'Tool.sln'), '\n');
+  const early = lastmile.gate({ ...toolPayload(controlForm('init-confirm'), 'loose-init'), cwd: initRepo });
+  assert.match(early.hookSpecificOutput.permissionDecisionReason, /nothing has been previewed/);
+  const preview = { ...toolPayload(controlForm('init'), 'loose-init'), cwd: initRepo };
+  assert.equal(outcome(lastmile.gate(preview)), 'allow');
+  assert.match(contextOf(lastmile.record(ranPayload(preview))), /Nothing written yet/);
+  const confirm = { ...toolPayload(controlForm('init-confirm'), 'loose-init'), cwd: initRepo };
+  assert.match(lastmile.gate(confirm).hookSpecificOutput.permissionDecisionReason, /write .*\.lastmile\.json exactly as previewed\?/);
+  assert.ok(!fileSystem.existsSync(pathTools.join(initRepo, '.lastmile.json')), 'nothing written before the confirmed call ran');
+  assert.match(contextOf(lastmile.record(ranPayload(confirm))), /Written: /);
+  assert.ok(fileSystem.existsSync(pathTools.join(initRepo, '.lastmile.json')));
+
+  for (const action of ['off', 'split', 'init-confirm']) {
+    const refusal = lastmile.gate(toolPayload(controlForm(action), 'loose-agent', { agent_id: 'worker', agent_type: 'general-purpose' }));
+    assert.match(refusal.hookSpecificOutput.permissionDecisionReason, /^Not done: a subagent cannot send lastmile/, `subagent: ${action}`);
+    for (const mode of ['bypassPermissions', 'dontAsk', 'someNewMode', undefined]) {
+      const denial = lastmile.gate(toolPayload(controlForm(action), 'loose-mode', { permission_mode: mode }));
+      assert.equal(outcome(denial), 'deny', `${action} under ${mode}`);
+      assert.match(denial.hookSpecificOutput.permissionDecisionReason, new RegExp(`cannot ask the user to confirm.*type /lastmile:${action}`));
+    }
+  }
+  assert.equal(outcome(lastmile.gate(toolPayload(controlForm('status'), 'loose-agent', { agent_id: 'worker' }))), 'allow', 'a subagent may read');
+  for (const mode of ['default', 'acceptEdits', 'plan', 'auto']) {
+    assert.equal(outcome(lastmile.gate(toolPayload(controlForm('off'), 'loose-modes', { permission_mode: mode }))), 'ask', mode);
+  }
+  assert.equal(gateOn('LASTMILE_SPLIT=1 git switch -c by-prefix', busy, 'Bash', { permission_mode: 'bypassPermissions' }), 'deny',
+    'the prefix is a loosening action too');
+  const unknown = lastmile.gate(toolPayload(controlForm('disable'), 'loose'));
+  assert.match(unknown.hookSpecificOutput.permissionDecisionReason, /no action "disable"\. Valid actions: status, init, on .*off, split, init-confirm/);
+  const noCallId = lastmile.gate({ ...toolPayload(controlForm('status'), 'loose'), tool_use_id: undefined });
+  assert.equal(outcome(noCallId), 'deny', 'no call id: nothing to tie the action to');
+});
+
+test('the control form run by hand prints a note and changes nothing; the core hands the model the real path', () => {
+  const ran = childProcess.spawnSync(process.execPath, [SCRIPT, 'control', 'off'], { encoding: 'utf8', env: process.env });
+  assert.equal(ran.status, 0);
+  assert.match(ran.stdout, /^lastmile control off: .*If there is none, nothing changed/);
+  const core = lastmile.skillCore();
+  assert.ok(core.includes(`node "${PLUGIN_ROOT}/hooks/lastmile.js" control <action>`), 'the core names the real script');
+  assert.ok(!core.includes('${CLAUDE_PLUGIN_ROOT}'));
 });
 
 test('twenty concurrent writers lose no update and leave no staging file', async () => {

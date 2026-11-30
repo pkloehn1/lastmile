@@ -1,11 +1,12 @@
 {
   "entries": [
-    { "id": "gate", "events": ["PreToolUse"], "description": "Denies a new branch, issue or pull request beside open work" },
-    { "id": "record", "events": ["PostToolUse"], "description": "Records each successful, unmasked run of a .lastmile.json command against the working tree" },
+    { "id": "gate", "events": ["PreToolUse"], "description": "Denies a new branch, issue or pull request beside open work; answers the model's control form; refuses the model the user-only slash commands" },
+    { "id": "record", "events": ["PostToolUse"], "description": "Records each successful, unmasked run of a .lastmile.json command against the working tree, and applies a control action the gate answered" },
     { "id": "stop", "events": ["Stop"], "description": "Blocks a main-session turn once when the tree changed and the .lastmile.json commands have not run since" },
-    { "id": "session", "events": ["SessionStart"], "description": "Injects the skill's core and proposes lastmile init where there is no .lastmile.json" },
+    { "id": "session", "events": ["SessionStart"], "description": "Injects the skill's core and proposes /lastmile:init where there is no .lastmile.json" },
     { "id": "subagent", "events": ["SubagentStart"], "description": "Injects the skill's core into each subagent" },
-    { "id": "prompt", "events": ["UserPromptSubmit"], "description": "Counts turns, refreshes each configured repository's starting tree, and consumes the typed lastmile commands" },
+    { "id": "prompt", "events": ["UserPromptSubmit"], "description": "Counts turns, refreshes each configured repository's starting tree, and consumes the typed lastmile phrases" },
+    { "id": "expand", "events": ["UserPromptExpansion"], "description": "Carries out /lastmile:status, init, on, off, split and init-confirm when the user types them" },
     { "id": "init", "events": [], "description": "The lastmile init proposal, preview and confirm; not a hook of its own, switched off with LASTMILE_DISABLE=init" }
   ]
 }

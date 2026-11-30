@@ -8,7 +8,9 @@
 //   session   SessionStart  injects the skill's core; proposes `lastmile init` where there is no .lastmile.json
 //   subagent  SubagentStart injects the same core into each subagent
 //   prompt    UserPromptSubmit  counts turns, refreshes each configured repository's starting tree, and consumes
-//             `lastmile status|reset|off|split ok|init|init confirm`
+//             `lastmile status|reset|on|off|split ok|init|init confirm`
+//   expand    UserPromptExpansion  carries out /lastmile:<action> when the user types it
+// The gate also answers the model's control form `node <this file> control <action>`, which record then applies.
 // Switches: LASTMILE_GATE=remind|off, LASTMILE_DISABLE=<ids>, LASTMILE_SUBAGENT_CREATE=allow.
 // Standard library only. Every role exits 0; only the gate denies, and only once it has recognised a creation.
 
@@ -685,15 +687,94 @@ function preToolAnswer(decision, reason) {
   return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: decision, permissionDecisionReason: reason } };
 }
 
+// ------------------------------------------------------------------ the model's control form
+// `node "<plugin root>/hooks/lastmile.js" control <action>`, sent as the whole command. The script only prints a
+// note; the gate decides, and the record hook applies the action for that one confirmed call.
+
+const CONTROL_EXACT = /^\s*node(?:\.exe)?\s+(?:"([^"$`]+)"|'([^']+)'|([^\s"'$`;&|<>()]+))\s+control\s+([A-Za-z-]+)\s*$/;
+const CONTROL_MENTION = /lastmile\.js\b[\s\S]*\bcontrol\b/;
+// Claude Code can show a permission prompt in these modes (permission-modes docs); in any other, an ask never reaches the user.
+const PROMPTING_MODES = new Set(['default', 'acceptEdits', 'plan', 'auto']);
+const USER_COMMAND = { off: '/lastmile:off (or type: lastmile off)', split: '/lastmile:split (or type: lastmile split ok)',
+  'init-confirm': '/lastmile:init-confirm (or type: lastmile init confirm)' };
+
+function samePath(first, second) {
+  const normal = (text) => pathTools.resolve(text).replace(/\\/g, '/');
+  return process.platform === 'win32' ? normal(first).toLowerCase() === normal(second).toLowerCase() : normal(first) === normal(second);
+}
+
+// null when the call is no control form; {exact: false} for a mention that is not the whole, plain command.
+function controlCall(hookPayload) {
+  const toolName = String(hookPayload.tool_name || '');
+  if (toolName !== 'Bash' && toolName !== 'PowerShell') return null;
+  const commandText = String((hookPayload.tool_input || {}).command || '');
+  if (!CONTROL_MENTION.test(commandText)) return null;
+  const found = CONTROL_EXACT.exec(commandText);
+  const scriptPath = found ? found[1] || found[2] || found[3] : '';
+  if (!found || !samePath(scriptPath, __filename)) return { exact: false };
+  return { exact: true, action: found[4].toLowerCase() };
+}
+
+const VALID_CONTROL = 'Valid actions: status, init, on (sent at once); off, split, init-confirm (the user confirms each).';
+
+function controlAnswer(control, hookPayload, sessionId) {
+  const action = control.action;
+  if (![...READ_ONLY_ACTIONS, ...LOOSENING_ACTIONS].includes(action)) {
+    return preToolAnswer('deny', `Not done: lastmile has no action "${action}". ${VALID_CONTROL} Pick the one the user asked for, `
+      + 'or ask them which they mean.');
+  }
+  const callId = String(hookPayload.tool_use_id || '');
+  if (!callId) return preToolAnswer('deny', 'Not done: this call has no tool_use_id, so lastmile cannot tie the action to it.');
+  const loosening = LOOSENING_ACTIONS.includes(action);
+  if (loosening && hookPayload.agent_id) {
+    logDecision(sessionId, { decision: 'deny-subagent-control', action });
+    return preToolAnswer('deny', `Not done: a subagent cannot send lastmile ${action}, and has no override. Report to your caller `
+      + 'what you wanted and why.');
+  }
+  const mode = String(hookPayload.permission_mode || '');
+  if (loosening && !PROMPTING_MODES.has(mode)) {
+    logDecision(sessionId, { decision: 'deny-no-prompt', action, mode });
+    return preToolAnswer('deny', `Not done: in permission mode "${mode || 'unknown'}" Claude Code cannot ask the user to confirm, `
+      + `so lastmile takes ${action} only from the user. Tell the user they can type ${USER_COMMAND[action]}.`);
+  }
+  const state = loadState(sessionId);
+  if (action === 'init-confirm' && !state.pending_init) {
+    return preToolAnswer('deny', 'Not done: nothing has been previewed to write. Send lastmile control init first, show the user the '
+      + 'preview, and confirm only if they ask for it.');
+  }
+  updateState(sessionId, (latest) => { latest.control_calls = { ...(latest.control_calls || {}), [callId]: action }; });
+  logDecision(sessionId, { decision: loosening ? 'ask-control' : 'allow-control', action });
+  if (!loosening) return preToolAnswer('allow', `lastmile ${action}`);
+  const question = {
+    off: 'switch lastmile OFF for this session?',
+    split: `let one new branch, issue or pull request through beside open work in ${state.last_denied || 'any repository'}?`,
+    'init-confirm': `write ${state.pending_init?.path} exactly as previewed?`,
+  }[action];
+  return preToolAnswer('ask', `lastmile: ${question}\nThe model is asking for this on your behalf. Approve only if you asked for it.`);
+}
+
+// The user-only slash commands are never the model's to run, even when the user's message names them.
+function skillAnswer(hookPayload) {
+  const toolInput = hookPayload.tool_input || {};
+  const named = /^\/?lastmile:(off|split|init-confirm)$/.exec(String(toolInput.skill || toolInput.command || toolInput.name || '').trim());
+  if (!named) return null;
+  return preToolAnswer('deny', `Not done: /lastmile:${named[1]} is the user's own command. Ask the user whether they want it; `
+    + `they can type ${USER_COMMAND[named[1]]}, or you can send the control form for them to confirm.`);
+}
+
 function gate(hookPayload) {
   const sessionId = String(hookPayload.session_id || '');
+  if (String(hookPayload.tool_name || '') === 'Skill') return skillAnswer(hookPayload);
+  // Before the off check: switching back on must work while lastmile is off.
+  const control = controlCall(hookPayload);
+  if (control && control.exact) return controlAnswer(control, hookPayload, sessionId);
   const creations = recognise(hookPayload);
   if (!creations.length || loadState(sessionId).off) return null;
   try { // a creation is recognised: from here on, any failure denies
     return decide(hookPayload, sessionId, creations);
   } catch (error) {
     return preToolAnswer('deny', `Not created: lastmile could not check this ${creations[0].kind} (${error.message}). `
-      + 'Stop and tell the user. They can type lastmile off, or start Claude Code with LASTMILE_GATE=off.');
+      + 'Stop and tell the user. They can type /lastmile:off, or start Claude Code with LASTMILE_GATE=off.');
   }
 }
 
@@ -727,6 +808,11 @@ function decide(hookPayload, sessionId, creations) {
       logDecision(sessionId, { decision: 'allow-split-ok', repo: where, kind: creation.kind });
       continue;
     }
+    if (creation.splitRequested && !PROMPTING_MODES.has(String(hookPayload.permission_mode || ''))) {
+      logDecision(sessionId, { decision: 'deny-no-prompt', repo: where, kind: creation.kind });
+      return preToolAnswer('deny', `Not created: ${creation.kind} in ${where}. In permission mode "${hookPayload.permission_mode || 'unknown'}" `
+        + `Claude Code cannot ask the user to confirm LASTMILE_SPLIT=1. Tell the user what is open; they can type ${USER_COMMAND.split}.`);
+    }
     if (creation.splitRequested) {
       logDecision(sessionId, { decision: 'ask', repo: where, kind: creation.kind });
       return preToolAnswer('ask', `lastmile: create a ${creation.kind} in ${where} even though this is open?\n${listing}\n`
@@ -741,7 +827,7 @@ function decide(hookPayload, sessionId, creations) {
     return preToolAnswer('deny', `Not created: ${creation.kind} in ${where}. ${items.length ? 'Work is already open there' : 'Its open work could not be checked'}:\n`
       + `${listing}\nStop and tell the user, in plain words, what is open and that they can ${choices}. Create it anyway `
       + 'only after the user says so in their own words: then re-send the same command prefixed with LASTMILE_SPLIT=1 '
-      + '(PowerShell: $env:LASTMILE_SPLIT=1;), and the user confirms at the prompt. The user can also type: lastmile split ok');
+      + '(PowerShell: $env:LASTMILE_SPLIT=1;), and the user confirms at the prompt. The user can also type /lastmile:split.');
   }
   return null;
 }
@@ -758,6 +844,16 @@ function record(hookPayload) {
   const toolName = String(hookPayload.tool_name || '');
   const toolInput = hookPayload.tool_input || {};
   const state = loadState(sessionId);
+  const controlAction = (state.control_calls || {})[String(hookPayload.tool_use_id || '')];
+  if (controlAction) { // the gate answered this very call; for off, split and init-confirm the user confirmed it
+    updateState(sessionId, (latest) => { delete (latest.control_calls || {})[hookPayload.tool_use_id]; });
+    const outcome = runAction(controlAction, hookPayload, sessionId);
+    return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: `lastmile ${controlAction} (${clockTime()}): ${outcome}` } };
+  }
+  if (controlCall(hookPayload)) {
+    return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'lastmile did nothing: its control form works '
+      + `only as the whole command, alone: node "${__filename}" control <action>. ${VALID_CONTROL}` } };
+  }
   if (['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(toolName)) {
     // An edit in a configured repository the state does not hold (never seen, or dropped at a prompt) registers it as changed.
     const editedFile = String(toolInput.file_path || toolInput.notebook_path || '');
@@ -839,7 +935,8 @@ function skillCore(skillFile = pathTools.join(PLUGIN_ROOT, 'skills', 'lastmile',
   }
   const section = /^## Core\n[\s\S]*?(?=^## |(?![\s\S]))/m.exec(skillText);
   if (!section) return '';
-  const core = section[0].trim();
+  // The model gets the real script path, as Claude Code substitutes it when it renders a plugin skill.
+  const core = section[0].trim().split('${CLAUDE_PLUGIN_ROOT}').join(PLUGIN_ROOT);
   if (core.length <= CORE_CHARACTER_CAP) return core;
   return core.slice(0, CORE_CHARACTER_CAP) + `\n[lastmile: core cut at ${CORE_CHARACTER_CAP} characters; read the rest in ${skillFile}]`;
 }
@@ -893,7 +990,7 @@ function session(hookPayload) {
   const core = skillCore();
   const repo = repoRoot(String(hookPayload.cwd || ''));
   const proposal = repo && !initRefusal(repo)
-    ? `lastmile: ${repo} has no .lastmile.json yet, so nothing checks that tests ran before a turn ends. Type lastmile init `
+    ? `lastmile: ${repo} has no .lastmile.json yet, so nothing checks that tests ran before a turn ends. Type /lastmile:init `
       + 'to see the file it would write; nothing is written until you confirm.' : '';
   if (!core && !proposal) return null;
   const response = { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: [core, proposal].filter(Boolean).join('\n\n') } };
@@ -934,9 +1031,9 @@ function previewInit(hookPayload, sessionId) {
   const setup = detectTestSetup(repo);
   const plan = { repo, path: pathTools.join(repo, '.lastmile.json'), content: JSON.stringify({ test: setup.commands, artifact: [] }, null, 2) + '\n' };
   updateState(sessionId, (latest) => { latest.pending_init = plan; });
-  return `Nothing written yet. This is what lastmile init confirm would create:\n${plan.path}\n${plan.content}`
+  return `Nothing written yet. This is what /lastmile:init-confirm would create:\n${plan.path}\n${plan.content}`
     + `(test: found from ${setup.evidence}. The artifact list is empty: what your users receive is yours to name.)\n`
-    + 'To write exactly this, type: lastmile init confirm';
+    + 'To write exactly this, type /lastmile:init-confirm.';
 }
 
 // Step two, `lastmile init confirm`: write the previewed plan, never over an existing file, then read it back.
@@ -946,7 +1043,7 @@ function confirmInit(hookPayload, sessionId) {
   const plan = state.pending_init;
   const earlier = state.init_written || {};
   if (!plan && earlier.repo === repo) return `Already written at ${earlier.clock}: ${earlier.path}. Nothing changed.`;
-  if (!plan || plan.repo !== repo) return 'Nothing written: there is no preview for this repository. Type lastmile init first to see what it would write.';
+  if (!plan || plan.repo !== repo) return 'Nothing written: there is no preview for this repository. Type /lastmile:init first to see what it would write.';
   const refusal = initRefusal(repo);
   if (refusal) return `Nothing written: ${refusal}.`;
   fileSystem.writeFileSync(plan.path, plan.content, { flag: 'wx' });
@@ -963,15 +1060,20 @@ function confirmInit(hookPayload, sessionId) {
 
 const SPLIT_REPEAT_MILLISECONDS = 60000; // a second `lastmile split ok` this soon is a resend, not a second approval
 
-// `lastmile off`, `lastmile reset` and `lastmile split ok`; a repeat changes nothing and says since when.
-function switchCommand(commandWord, sessionId) {
+// off, on, reset and split; a repeat changes nothing and says since when.
+function switchCommand(action, sessionId) {
   const state = loadState(sessionId);
-  if (commandWord === 'off') {
+  if (action === 'off') {
     if (state.off) return `lastmile was already OFF, since ${state.off_at}. Nothing changed.`;
     updateState(sessionId, (latest) => { latest.off = true; latest.off_at = clockTime(); });
-    return 'lastmile is OFF for this session.\nType lastmile reset to turn it back on.';
+    return 'lastmile is OFF for this session.\nType /lastmile:on to turn it back on.';
   }
-  if (commandWord === 'reset') {
+  if (action === 'on') {
+    if (!state.off) return 'lastmile was already ON. Nothing changed.';
+    updateState(sessionId, (latest) => { delete latest.off; delete latest.off_at; });
+    return 'lastmile is ON again for this session.';
+  }
+  if (action === 'reset') {
     updateState(sessionId, (latest) => { for (const key of Object.keys(latest)) delete latest[key]; });
     return `lastmile is ON${state.off ? ' again' : ''}. This session's lastmile state is cleared.`;
   }
@@ -987,9 +1089,33 @@ function switchCommand(commandWord, sessionId) {
   return `Approved: the next new branch, issue or pull request in ${where} will be let through, once.`;
 }
 
+// The six actions every route reaches (slash command, the model's control form, typed phrase), plus typed reset.
+const READ_ONLY_ACTIONS = ['status', 'init', 'on'];
+const LOOSENING_ACTIONS = ['off', 'split', 'init-confirm'];
+const TYPED_ACTIONS = { status: 'status', init: 'init', 'init confirm': 'init-confirm', 'on': 'on', off: 'off', 'split ok': 'split', reset: 'reset' };
+
+function runAction(action, hookPayload, sessionId) {
+  logDecision(sessionId, { decision: `user-${action}` });
+  if (action === 'status') return statusReport(sessionId);
+  if (action === 'init') return previewInit(hookPayload, sessionId);
+  if (action === 'init-confirm') return confirmInit(hookPayload, sessionId);
+  return switchCommand(action, sessionId);
+}
+
+// UserPromptExpansion fires only when the user types the command, never when the model calls the Skill tool, so a
+// typed /lastmile:<action> is the user's own act. The outcome goes to the model as context; nothing is blocked.
+function expand(hookPayload) {
+  const named = /^lastmile:([a-z-]+)$/.exec(String(hookPayload.command_name || ''));
+  if (!named || ![...READ_ONLY_ACTIONS, ...LOOSENING_ACTIONS].includes(named[1])) return null;
+  const sessionId = String(hookPayload.session_id || '');
+  const outcome = runAction(named[1], hookPayload, sessionId);
+  return { hookSpecificOutput: { hookEventName: 'UserPromptExpansion',
+    additionalContext: `lastmile /lastmile:${named[1]} (${clockTime()}): ${outcome}\nHandled by lastmile when the user typed the command.` } };
+}
+
 function prompt(hookPayload) {
   const sessionId = String(hookPayload.session_id || '');
-  const typed = /^\s*lastmile\s+(status|reset|off|split\s+ok|init(?:\s+confirm)?)\s*[.!]?\s*$/i.exec(String(hookPayload.prompt || ''));
+  const typed = /^\s*lastmile\s+(status|reset|on|off|split\s+ok|init(?:\s+confirm)?)\s*[.!]?\s*$/i.exec(String(hookPayload.prompt || ''));
   if (!typed) {
     // A new turn starts from the tree as it is now, so the user's own edits between turns never count.
     // Each configured repository costs one fingerprint; one not refreshed within the budget is dropped, never
@@ -1011,12 +1137,7 @@ function prompt(hookPayload) {
     return null;
   }
   const commandWord = typed[1].toLowerCase().split(/\s+/).join(' ');
-  let outcome;
-  if (commandWord === 'status') outcome = statusReport(sessionId);
-  else if (commandWord === 'init') outcome = previewInit(hookPayload, sessionId);
-  else if (commandWord === 'init confirm') outcome = confirmInit(hookPayload, sessionId);
-  else outcome = switchCommand(commandWord, sessionId);
-  logDecision(sessionId, { decision: `user-${commandWord.replace(' ', '-')}` });
+  const outcome = runAction(TYPED_ACTIONS[commandWord], hookPayload, sessionId);
   // Claude Code shows a UserPromptSubmit block under its own "blocked by hook" label; this text says what happened.
   const message = `lastmile ${commandWord} (${clockTime()}): ${outcome}\nHandled by lastmile; nothing was sent to Claude.`;
   return { decision: 'block', reason: message, hookSpecificOutput: { hookEventName: 'UserPromptSubmit', suppressOriginalPrompt: true } };
@@ -1024,7 +1145,7 @@ function prompt(hookPayload) {
 
 // ------------------------------------------------------------------ entry point
 
-const ROLES = { gate, record, stop, session, subagent, prompt };
+const ROLES = { gate, record, stop, session, subagent, prompt, expand };
 
 function readPayload() {
   const chunks = [];
@@ -1067,5 +1188,11 @@ function main(roleName) {
   process.exitCode = 0;
 }
 
-module.exports = { main, ROLES, tokenize, splitStages, recognise, gate, record, stop, session, subagent, prompt, skillCore,
+// Run as `node lastmile.js control <action>` (the model's control form): the hooks around the call do the work.
+if (require.main === module && process.argv[2] === 'control') {
+  process.stdout.write(`lastmile control ${process.argv[3] || ''}: lastmile's own answer comes with this call's result. `
+    + 'If there is none, nothing changed: send the command alone, exactly as the lastmile skill gives it.\n');
+}
+
+module.exports = { main, ROLES, tokenize, splitStages, recognise, gate, record, stop, session, subagent, prompt, expand, skillCore,
   detectTestCommands, initRefusal, fingerprint, turnKey, loadState, updateState, openWork, runCommand, CORE_CHARACTER_CAP };

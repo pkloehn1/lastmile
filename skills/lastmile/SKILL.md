@@ -225,6 +225,23 @@ PR", "I did not widen this PR to do it", "worth its own sweep", "correctly
 deferred to #N", "open items I am not touching". If finished adjacent work is
 left, do it. If it cannot be done, name the rung that stops you.
 
+When the user asks, in any words, to see lastmile's state, set it up, switch it
+on or off, or let one creation through beside open work: read their words and
+pick one action. Say in one line which action you picked and why, then send it
+as the whole command, alone, with nothing chained to it:
+
+`node "${CLAUDE_PLUGIN_ROOT}/hooks/lastmile.js" control <action>`
+
+- `status`, `init` (a preview; writes nothing) and `on` run at once.
+- `off`, `split` (one new branch, issue or pull request beside open work) and
+  `init-confirm` (writes the previewed `.lastmile.json`) wait for the user to
+  confirm at Claude Code's prompt. Never send one of these unless the user
+  asked for it. If you are not sure which action they mean, ask, naming the
+  choices.
+
+lastmile's answer comes with the call's result; give it to the user in one
+line. The user can also type `/lastmile:<action>` for any of the six.
+
 ## Why this exists
 
 Every rule here came from a real failure. Rules whose reasons have been sanded

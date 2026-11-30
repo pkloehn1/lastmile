@@ -37,7 +37,7 @@ installs as a plugin.
 
 The hooks need `node` on `PATH`, as ECC and ponytail do. They use only Node's
 standard library. They write into your project only when you ask:
-`lastmile init confirm` writes `.lastmile.json`.
+`/lastmile:init-confirm` writes `.lastmile.json`.
 
 Without `node`, each hook fails and Claude Code shows a hook error on every
 call. The tool call still goes ahead, because no lastmile hook is configured to
@@ -45,8 +45,51 @@ block when it fails. No lastmile switch can silence those errors, because the
 switches are read by the hook, which then cannot start. Disable the plugin
 instead (`claude plugin disable lastmile@lastmile`).
 
-Then, in each repository, type `lastmile init` once (see
+Then, in each repository, type `/lastmile:init` once (see
 [`.lastmile.json`](#lastmilejson)).
+
+## Commands
+
+Each action has three routes:
+- **A slash command:** type it, and lastmile carries it out before the model
+  reads anything. The model then states the outcome in one line.
+- **Ordinary words:** the model picks the action, says which one and why, and
+  sends it. You confirm the three loosening actions at Claude Code's own
+  permission prompt, which the model cannot answer.
+- **A typed phrase,** as the whole prompt: the fallback that never involves the
+  model (see [Typed phrases](#typed-phrases)).
+
+| Action | Slash command | Typed phrase | In ordinary words, for example | Who confirms |
+|---|---|---|---|---|
+| See what lastmile is checking | `/lastmile:status` | `lastmile status` | "is lastmile on?" | Nobody: it only reads |
+| Preview the setup file | `/lastmile:init` | `lastmile init` | "set lastmile up here" | Nobody: it writes nothing |
+| Switch back on | `/lastmile:on` | `lastmile on` | "turn lastmile back on" | Nobody: it adds care; it works while lastmile is off |
+| Switch off for this session | `/lastmile:off` | `lastmile off` | "switch lastmile off for now" | You: the slash command or the phrase, or Yes at the prompt |
+| Let one creation through beside open work | `/lastmile:split` | `lastmile split ok` | "make the new branch anyway" | You, the same ways |
+| Write the previewed setup file | `/lastmile:init-confirm` | `lastmile init confirm` | "yes, write that file" | You, the same ways |
+
+How each rule is held:
+- **The model cannot run the user-only three.** Their skills set
+  `disable-model-invocation: true`, and the gate denies a Skill call for them.
+  Their work is done only by the `expand` hook, which Claude Code runs when you
+  type the command, never when the model calls the Skill tool.
+- **For ordinary words,** the model sends
+  `node "<plugin>/hooks/lastmile.js" control <action>` as the whole command,
+  with nothing chained, piped, substituted or redirected. The gate answers
+  only that exact form:
+  - it lets `status`, `init` and `on` run at once;
+  - it asks you about `off`, `split` and `init-confirm`;
+  - it denies an action that does not exist, with the list of valid ones.
+
+  The `record` hook applies the action only for the call the gate answered, so
+  your No changes nothing. Any other form gets no answer from the gate, the
+  usual permissions apply, and `record` tells the model that nothing changed.
+- **A subagent is refused** `off`, `split` and `init-confirm`, with no
+  override.
+- **Where Claude Code cannot show you a prompt,** the gate denies the three
+  loosening actions and names the slash command. That covers
+  `bypassPermissions`, `dontAsk`, a missing mode and any mode lastmile does not
+  know. It also covers the `LASTMILE_SPLIT=1` prefix.
 
 ## What the hooks enforce
 
@@ -123,7 +166,7 @@ reason names the real cause and the fix that matches it:
 
 Both ways past a denial work as for open work:
 - `LASTMILE_SPLIT=1` turns it into a prompt for you;
-- `lastmile split ok` passes the next creation.
+- `/lastmile:split` (or `lastmile split ok`) passes the next creation.
 
 A subagent is denied with no override. A pull or merge request for the current
 branch is denied too while the read fails: the read is what shows whether
@@ -151,7 +194,7 @@ So a `grep`, `echo`, commit message or here-document that mentions
 
 | Who | What happens, and the way forward |
 |---|---|
-| Main session | Denied. The reason starts "Not created:", lists what is open, and tells the model to stop and tell you, in plain words, what is open and what your choices are: put the work on the open branch (`git switch <branch>`), or create it anyway. The model may re-send the command prefixed with `LASTMILE_SPLIT=1` (PowerShell: `$env:LASTMILE_SPLIT=1;`) only after you say so in your own words, and you then confirm at the permission prompt, which stays the control. Or you type `lastmile split ok`. |
+| Main session | Denied. The reason starts "Not created:", lists what is open, and tells the model to stop and tell you, in plain words, what is open and what your choices are: put the work on the open branch (`git switch <branch>`), or create it anyway. The model may re-send the command prefixed with `LASTMILE_SPLIT=1` (PowerShell: `$env:LASTMILE_SPLIT=1;`) only after you say so in your own words, and you then confirm at the permission prompt, which stays the control. Where no prompt can reach you (see [Commands](#commands)), the prefix is denied. Or you type `/lastmile:split` (or `lastmile split ok`). |
 | Subagent | Denied, with no override. The subagent reports to its caller what it would have created. You can allow subagent creations for a session started with `LASTMILE_SUBAGENT_CREATE=allow`. |
 
 The gate fails closed only once it has recognised a creation. Before that point,
@@ -234,12 +277,12 @@ as they are run. An invalid file is named in the block's reason.
 **Setting it up** follows ECC's project setup (`/project-init`): detect, show
 what would change, then apply only after you confirm. At session start, in a
 git repository without the file, `session` proposes it in one visible line.
-Then two steps, each typed as the whole prompt:
+Then two steps, by any route in [Commands](#commands):
 
-1. `lastmile init` shows exactly what would be written and where: the file that
+1. `/lastmile:init` shows exactly what would be written and where: the file that
    showed the test command, the path, and the full content. It writes nothing.
-2. `lastmile init confirm` writes exactly that preview, then reads the file back
-   and shows it.
+2. `/lastmile:init-confirm` writes exactly that preview, then reads the file
+   back and shows it.
 
 The preview reads a short table at the repository root:
 
@@ -265,20 +308,23 @@ confirm. It does not write:
 The file is left untracked for you to commit with your next change, because it
 is real configuration and the commit is yours.
 
-## Your commands
+## Typed phrases
 
 Type one as the whole prompt. The hook consumes it and shows you the answer, and
-the model never sees it.
+the model never sees it. They are the fallback for when the model is confused
+or refuses; `lastmile reset`, which also clears the session's state, exists only
+here.
 
 Claude Code shows the answer under its own label, "UserPromptSubmit operation
 blocked by hook". That is only how it presents a hook that consumes a prompt:
 the hooks documentation offers no other way to answer without passing the text
-to Claude. So every answer starts with the command and the time, then the
-outcome, and ends with "Handled by lastmile; nothing was sent to Claude.":
+to Claude. The slash commands have no such label, because they block nothing.
+So every typed answer starts with the command and the time, then the outcome,
+and ends with "Handled by lastmile; nothing was sent to Claude.":
 
 ```text
 lastmile off (23:04:17): lastmile is OFF for this session.
-Type lastmile reset to turn it back on.
+Type /lastmile:on to turn it back on.
 Handled by lastmile; nothing was sent to Claude.
 ```
 
@@ -289,26 +335,28 @@ harmless:
 - a second `lastmile split ok` within a minute grants no second creation;
 - a second `lastmile init confirm` says the file was already written.
 
-| Command | Does |
+| Phrase | Does |
 |---|---|
 | `lastmile status` | Shows each repository's verify state and what has not run since the last change, a pending split approval, and where the decision log is |
 | `lastmile split ok` | Approves one new branch, issue or pull request in the repository last refused, within the next turn; a repeat within a minute grants nothing more |
 | `lastmile init` | Shows the `.lastmile.json` it would write, and where (above) |
 | `lastmile init confirm` | Writes the file that `lastmile init` showed |
-| `lastmile off` | Switches every lastmile hook off for this session (the prompt hook still reads your commands, so `lastmile reset` works) |
+| `lastmile off` | Switches every lastmile hook off for this session (the prompt and expand hooks still read your commands, and the gate still answers `control on`) |
+| `lastmile on` | Switches lastmile back on, keeping this session's state |
 | `lastmile reset` | Clears this session's state and switches the hooks back on |
 
 ## Hooks and switches
 
 | Id | Event | Does |
 |---|---|---|
-| `gate` | PreToolUse | Denies a new branch, issue or pull request beside open work |
-| `record` | PostToolUse | Records successful, unmasked runs of `.lastmile.json` commands |
+| `gate` | PreToolUse | Denies a new branch, issue or pull request beside open work; answers the model's control form; denies the model a Skill call for `/lastmile:off`, `split` and `init-confirm` |
+| `record` | PostToolUse | Records successful, unmasked runs of `.lastmile.json` commands, and applies a control action for the one call the gate answered |
 | `stop` | Stop | Blocks a main-session turn once when the tree changed and those commands have not run since |
-| `session` | SessionStart | Injects the core, and proposes `lastmile init` |
+| `session` | SessionStart | Injects the core, and proposes `/lastmile:init` |
 | `subagent` | SubagentStart | Injects the core into each subagent |
-| `prompt` | UserPromptSubmit | Counts turns, takes each configured repository's starting tree, and consumes your commands |
-| `init` | (none) | The `lastmile init` proposal, preview and confirm |
+| `prompt` | UserPromptSubmit | Counts turns, takes each configured repository's starting tree, and consumes your typed phrases |
+| `expand` | UserPromptExpansion | Carries out a `/lastmile:<action>` you type, and gives the model the outcome |
+| `init` | (none) | The `/lastmile:init` proposal, preview and confirm |
 
 Set these in the environment you start Claude Code from, so the model cannot
 change them:
@@ -320,7 +368,7 @@ change them:
 | `LASTMILE_DISABLE=<ids>` | A comma-separated list of hook ids to switch off, for example `stop,init` |
 | `LASTMILE_SUBAGENT_CREATE=allow` | Subagents may create branches, issues and pull requests (worktree workers) |
 
-From narrowest to widest: `lastmile split ok` covers one action, `lastmile off`
+From narrowest to widest: `/lastmile:split` covers one action, `/lastmile:off`
 one session, the variables every session started with them, and
 `claude plugin disable lastmile@lastmile` disables the plugin. Each session's
 state and decision log is kept under Claude Code's plugin data directory. Files
@@ -332,7 +380,7 @@ lastmile depends on nothing from ECC, and they coexist:
 
 | ECC | What lastmile does | What you do |
 |---|---|---|
-| `/pr`, `/prp-pr` (push, then `gh pr create`) | A pull request for the current branch passes. One beside another open pull request of yours is denied. | Type `lastmile split ok` when that is meant |
+| `/pr`, `/prp-pr` (push, then `gh pr create`) | A pull request for the current branch passes. One beside another open pull request of yours is denied. | Type `/lastmile:split` when that is meant |
 | `/prp-implement` (`git checkout -b feat/<plan>` from main) | Passes, unless you have open pull requests or unpushed commits on the current branch | The same |
 | `/santa-loop`, `/loop-start` (push, PR) | The same rules | The same |
 | `/orchestrate-worktrees` | Its Node script creates the worker branches itself, which the gate never sees. Workers run as separate sessions under the main-session rule. | Nothing; set `LASTMILE_SUBAGENT_CREATE=allow` only if Agent-tool subagents must branch |
@@ -444,7 +492,7 @@ diff. What the interventions shared was authority and verification, not size.
 
 ## Turning it off
 
-Type `lastmile off` for this session, or see [Hooks and switches](#hooks-and-switches).
+Type `/lastmile:off` (or `lastmile off`) for this session, or see [Hooks and switches](#hooks-and-switches).
 
 ## License
 

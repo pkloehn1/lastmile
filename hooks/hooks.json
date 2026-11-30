@@ -3,7 +3,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "^(Bash|PowerShell|mcp__.+__(create_issue|issue_write|create_branch|create_pull_request\\w*|create_merge_request))$",
+        "matcher": "^(Bash|PowerShell|Skill|mcp__.+__(create_issue|issue_write|create_branch|create_pull_request\\w*|create_merge_request))$",
         "hooks": [
           {
             "type": "command",
@@ -67,6 +67,18 @@
           {
             "type": "command",
             "command": "node -e \"require(require('path').join(process.env.CLAUDE_PLUGIN_ROOT,'hooks','lastmile.js')).main('prompt')\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "UserPromptExpansion": [
+      {
+        "matcher": "^lastmile:",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node -e \"require(require('path').join(process.env.CLAUDE_PLUGIN_ROOT,'hooks','lastmile.js')).main('expand')\"",
             "timeout": 30
           }
         ]
