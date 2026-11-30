@@ -4,6 +4,29 @@ All notable changes to this plugin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org).
 
+## [0.2.0](https://github.com/pkloehn1/lastmile/compare/v0.1.0...v0.2.0) (2026-11-30)
+
+
+### Features
+
+* **hooks:** count your open GitLab merge requests as open work ([4697052](https://github.com/pkloehn1/lastmile/commit/4697052a00435a2d97db7c11eee75dcb780aeaae)), closes [#12](https://github.com/pkloehn1/lastmile/issues/12)
+* **hooks:** enforce the gate's checkable rungs with Node hooks ([be6560f](https://github.com/pkloehn1/lastmile/commit/be6560f75daf42c459da189141c229510f6c7aec)), closes [#12](https://github.com/pkloehn1/lastmile/issues/12)
+* **hooks:** reach every lastmile action by slash command or ordinary words ([8ed18a7](https://github.com/pkloehn1/lastmile/commit/8ed18a7a37a6b1579b3bb95c877e172b1237d68d)), closes [#12](https://github.com/pkloehn1/lastmile/issues/12)
+* ship hooks so the gate reaches subagents and survives the session-start size limit ([fe7d4cc](https://github.com/pkloehn1/lastmile/commit/fe7d4cc8ed5e6ecd22901024f0cebc83a2dd34e5))
+
+
+### Bug Fixes
+
+* **hooks:** close three gaps the confirmation found ([050bab8](https://github.com/pkloehn1/lastmile/commit/050bab84bbe0a80f7382fb1edaec2a36658a1810)), closes [#12](https://github.com/pkloehn1/lastmile/issues/12)
+* **hooks:** deny a creation when open work cannot be read ([bf1df38](https://github.com/pkloehn1/lastmile/commit/bf1df3856fb4f57ccf5cc0b34f9e20b736fa1649)), closes [#12](https://github.com/pkloehn1/lastmile/issues/12)
+* **hooks:** end-of-turn check blocks once, in the main session only ([fe6f7e4](https://github.com/pkloehn1/lastmile/commit/fe6f7e4d7129c57ebee2802e05c14cb674073391)), closes [#12](https://github.com/pkloehn1/lastmile/issues/12)
+* **hooks:** read the plugin's text files whatever their line ends ([34e9c99](https://github.com/pkloehn1/lastmile/commit/34e9c99b39715d0969a5148e9c95f15ad7708813)), closes [#12](https://github.com/pkloehn1/lastmile/issues/12)
+* **hooks:** say plainly what happened, and why a check failed ([9719569](https://github.com/pkloehn1/lastmile/commit/9719569c1edd74c16464f3667b250e81c0db410c)), closes [#12](https://github.com/pkloehn1/lastmile/issues/12)
+* **hooks:** see the creations and the open work the gate missed ([26f9d88](https://github.com/pkloehn1/lastmile/commit/26f9d88772ee62abc081e0f3792830f8beb17b40)), closes [#12](https://github.com/pkloehn1/lastmile/issues/12)
+* **hooks:** set refusals out as short sections, and ask for the split line ([1559a7c](https://github.com/pkloehn1/lastmile/commit/1559a7c979b9f5992783f0f3113e646bd01a7cda)), closes [#12](https://github.com/pkloehn1/lastmile/issues/12)
+* say the gate has eight rungs in the plugin manifest ([0de36e7](https://github.com/pkloehn1/lastmile/commit/0de36e7ac730d7caab0bf7d9c2ce321e53d2a74c)), closes [#12](https://github.com/pkloehn1/lastmile/issues/12)
+* **test:** run the suite on Node 22, which takes no directory after --test ([817e976](https://github.com/pkloehn1/lastmile/commit/817e976d8b9ee6f6d7e48ef10e58e19a7b75b291)), closes [#12](https://github.com/pkloehn1/lastmile/issues/12)
+
 ## [0.1.0] - 2026-10-10
 
 ### Added
