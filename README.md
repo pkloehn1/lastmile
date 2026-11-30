@@ -83,17 +83,19 @@ Open work is either of:
   - with no upstream, on no remote branch;
   - with no remote at all, not on the default branch.
 
-The forge is chosen from `origin`. A host other than `github.com` is GitLab,
-read with one `glab` call:
+The forge is chosen from `origin`. A dotted host other than `github.com` or one
+of its subdomains (such as `ssh.github.com`, GitHub's SSH over port 443) is
+GitLab, read with one `glab` call:
 
 ```text
 glab api -X GET projects/:fullpath/merge_requests -f state=opened -f scope=created_by_me -f per_page=100
 ```
 
 That call runs in the repository, so `glab` fills in `:fullpath` and the host
-from the remote. Anything else uses `gh`, as before: `github.com`, no origin, a
-local path or a dotless SSH alias. Each command makes one call to one of the
-two, under the same 10-second deadline.
+from the remote. Anything else uses `gh`, as before: `github.com` and its
+subdomains, no origin, a local path, or a dotless host (an SSH alias, or a
+GitLab on `localhost`). Each command makes one call to one of the two, under
+the same 10-second deadline.
 
 The `glab` form comes from the installed binary's own help (glab 1.133.0):
 - `glab api` documents `-X GET` with `-f` fields as query parameters, and the
@@ -117,8 +119,9 @@ The gate reads command structure, not text. Its tokenizer understands:
 
 - single, double and ANSI-C quotes, here-documents, `<<<`, arithmetic `$((…))`,
   PowerShell here-strings and block comments;
-- `;`, `&&`, `||`, pipes, `(…)`, `$(…)` and backticks, including inside double
-  quotes;
+- `;`, `&&`, `||`, pipes, `(…)`, `$(…)` and backticks, and in Bash also inside
+  double quotes (a substitution there that cannot be read is skipped, and an
+  unclosed `$(` is plain text);
 - Bash keywords that start a compound command (`if`, `then`, `do`, `else`,
   `while`, `{`, `!`), and PowerShell script blocks `{ … }`;
 - `git -C`, `cd x &&`, wrappers such as `sudo` and `xargs`, and `bash -c` style payloads.
@@ -169,7 +172,9 @@ The starting point is taken afresh at every prompt, so edits you make between
 turns never count against the model. That costs one fingerprint per configured
 repository the session holds: about a second on a large repository, with 8
 seconds in all per prompt. A repository not fingerprinted in that time is
-dropped, never counted as changed, and the next edit in it registers it again.
+dropped and never counted as changed. The next edit in it registers it again as
+changed, and a run of one of its commands registers it from the tree as it is
+then, so a run alone blocks nothing.
 
 | The turn | What happens |
 |---|---|
@@ -312,6 +317,11 @@ Ways round that remain, so you can watch for them:
   `Start-Process git -ArgumentList …`, or an issue made with `curl`.
 - **GitHub Enterprise and other forges on their own host** are read with
   `glab` (above), which fails there, so only unpushed commits count.
+- **A GitLab on a dotless host,** such as `localhost`, is read with `gh`, which
+  fails there, so only unpushed commits count.
+- **PowerShell subexpressions inside double quotes,** such as
+  `Write-Host "$(git switch -c x)"`, are not read. Nor is a Bash substitution
+  inside double quotes that cannot be parsed.
 - **A command line the tokenizer cannot parse** passes, unless it is recognised as a creation.
 - **Weak evidence:** a configured command that runs nothing meaningful.
 - **Untracked build output** that is not gitignored changes the fingerprint
