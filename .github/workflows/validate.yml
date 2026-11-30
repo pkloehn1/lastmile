@@ -64,10 +64,23 @@ jobs:
           [ "${fail}" -eq 0 ] && echo "OK: agents valid"
           exit "${fail}"
 
+  # Windows as well as Linux: drive-letter paths, the state file's rename
+  # retry, pwsh and Windows PowerShell with a backslashed plugin root, and
+  # real git.exe only exist there, and the owner works on Windows.
   hooks:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     permissions:
       contents: read
+    env:
+      # The launcher tests fail rather than skip when a shell they need is missing.
+      LASTMILE_REQUIRE_SHELLS: "1"
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -78,8 +91,9 @@ jobs:
           node-version: "22"
 
       # The tests run recorded hook payloads against scratch git repositories
-      # and a fake gh, start the hooks.json command line from sh and pwsh, and
-      # check that the wiring, hooks.metadata.json and the README agree.
+      # and a fake gh, start the hooks.json command line from sh and pwsh (and
+      # Windows PowerShell on Windows), and check that the wiring,
+      # hooks.metadata.json and the README agree.
       - name: Lint and test the hooks
         run: |
           set -Eeuo pipefail

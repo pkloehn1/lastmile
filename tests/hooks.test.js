@@ -69,7 +69,7 @@ const GATE_COMMAND = LAUNCHER.PreToolUse[0].hooks[0].command;
 // Run a role as Claude Code would: the hooks.json command line through a shell, payload on stdin.
 function runHook(roleName, payload, environment = {}, shell = 'sh') {
   const commandLine = GATE_COMMAND.replace("main('gate')", `main('${roleName}')`);
-  const shellArguments = shell === 'pwsh' ? ['-NoProfile', '-Command', commandLine] : ['-c', commandLine];
+  const shellArguments = isPowerShell(shell) ? ['-NoProfile', '-Command', commandLine] : ['-c', commandLine];
   const result = childProcess.spawnSync(shell, shellArguments, {
     input: typeof payload === 'string' || Buffer.isBuffer(payload) ? payload : JSON.stringify(payload),
     env: { ...process.env, CLAUDE_PLUGIN_ROOT: PLUGIN_ROOT, ...environment }, encoding: 'utf8', timeout: 120000,
@@ -77,7 +77,11 @@ function runHook(roleName, payload, environment = {}, shell = 'sh') {
   return { stdout: result.stdout || '', status: result.status };
 }
 
-const hasShell = (name) => childProcess.spawnSync(name, name === 'pwsh' ? ['-NoProfile', '-Command', 'exit 0'] : ['-c', 'exit 0']).status === 0;
+function isPowerShell(shell) {
+  return shell === 'pwsh' || shell === 'powershell';
+}
+
+const hasShell = (name) => childProcess.spawnSync(name, isPowerShell(name) ? ['-NoProfile', '-Command', 'exit 0'] : ['-c', 'exit 0']).status === 0;
 
 const busy = makeRepo('busy repo');
 addBranch(busy, 'feat/open');
@@ -484,8 +488,14 @@ test('switches: LASTMILE_GATE=off and LASTMILE_DISABLE=<id> silence every hook',
 test('the launcher: the same command line works from sh and from pwsh; no node means a visible, non-blocking error', () => {
   setGh(OPEN_PULL_REQUEST);
   const payload = { session_id: 'launch', tool_name: 'Bash', tool_input: { command: 'git switch -c x' }, cwd: busy };
-  for (const shell of ['sh', 'pwsh']) {
-    if (!hasShell(shell)) continue;
+  // CI sets LASTMILE_REQUIRE_SHELLS=1, so a missing shell fails there instead of skipping. On Windows the plugin
+  // root is a backslashed path, and Windows PowerShell 5.1 runs the same line.
+  const shells = process.platform === 'win32' ? ['sh', 'pwsh', 'powershell'] : ['sh', 'pwsh'];
+  for (const shell of shells) {
+    if (!hasShell(shell)) {
+      assert.notEqual(process.env.LASTMILE_REQUIRE_SHELLS, '1', `${shell} is required here and missing`);
+      continue;
+    }
     const result = runHook('gate', payload, {}, shell);
     assert.equal(result.status, 0, shell);
     assert.match(result.stdout, /"permissionDecision":"deny"/, shell);
