@@ -352,7 +352,7 @@ function readPiece(commandText, position, powershell, substitutions) {
       } else if (current === '"' && powershell && commandText[cursor + 1] === '"') {
         text += '"';
         cursor += 2;
-      } else if (!powershell && (commandText.startsWith('$(', cursor) || current === '`')) {
+      } else if (!powershell && (commandText.startsWith('$(', cursor) || current === '`') && substitutionCloses(commandText, cursor)) {
         const inner = substitutionEnd(commandText, cursor);
         substitutions.push(commandText.slice(inner.start, inner.end));
         text += commandText.slice(cursor, inner.close);
@@ -369,6 +369,15 @@ function readPiece(commandText, position, powershell, substitutions) {
     return { text: commandText[position + 1] === '\n' ? '' : commandText[position + 1], end: position + 2 };
   }
   return { text: char, end: position + 1 };
+}
+
+// An unclosed `$(` or backtick inside double quotes is plain text, so the command around it still parses.
+function substitutionCloses(commandText, start) {
+  try {
+    return Boolean(substitutionEnd(commandText, start));
+  } catch (error) {
+    return false;
+  }
 }
 
 // The body of a `$(...)` (nesting counted) or `` `...` `` starting at `start`, and where it closes.
@@ -441,7 +450,11 @@ function splitStages(commandText, workingDir, powershell, depth = 0) {
     before = token.separator;
   }
   for (const substitution of depth < 3 ? tokenized.substitutions : []) {
-    stages.push(...splitStages(substitution, directory, powershell, depth + 1));
+    try {
+      stages.push(...splitStages(substitution, directory, powershell, depth + 1));
+    } catch (error) {
+      if (!(error instanceof ParseFailure)) throw error; // an unreadable substitution hides nothing around it
+    }
   }
   return stages;
 }
@@ -609,7 +622,7 @@ function openWork(creation, repo, startedAt) {
   // name: local paths, file:// and dotless SSH aliases do not count); otherwise GitHub through gh, as before.
   // Either fails quietly where the CLI is missing or not signed in.
   const host = remoteHost(originUrl);
-  const onGitHub = Boolean(creation.repoSlug) || !host.includes('.') || host === 'github.com';
+  const onGitHub = Boolean(creation.repoSlug) || !host.includes('.') || /(^|\.)github\.com$/.test(host);
   const listed = onGitHub ? listGitHub(creation, repo, remaining) : listGitLab(repo, remaining);
   if (!listed.requests) notes.push(`open ${listed.label} could not be read with ${listed.tool}, so only the current branch was checked`);
   for (const request of listed.requests || []) {
@@ -746,7 +759,8 @@ function record(hookPayload) {
     latest.repos = latest.repos || {};
     for (const run of runs) {
       if (!treePrints.get(run.repo)) continue;
-      const entry = latest.repos[run.repo] = latest.repos[run.repo] || { prior: null };
+      // A repository missing from state starts here: a run is not a change.
+      const entry = latest.repos[run.repo] = latest.repos[run.repo] || { prior: treePrints.get(run.repo) };
       entry.runs = { ...(entry.runs || {}), [run.text]: treePrints.get(run.repo) };
     }
   });

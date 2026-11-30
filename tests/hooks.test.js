@@ -258,8 +258,13 @@ test('GitLab: your open merge requests are open work, read with one glab call; G
   assert.equal(gateOn('git switch -c x', busy), 'deny', 'a local-path origin is read with gh');
   gitIn(busy, 'remote', 'set-url', 'origin', 'https://github.com/o/r.git');
   assert.equal(gateOn('git switch -c x', busy), 'deny');
-  gitIn(busy, 'remote', 'set-url', 'origin', pathTools.join(scratch, 'busy repo.git'));
   assert.deepEqual(takeCalls(fakeGlab), [], 'a GitHub remote never calls glab');
+  takeCalls(fakeGh);
+  gitIn(busy, 'remote', 'set-url', 'origin', 'ssh://git@ssh.github.com:443/o/r.git');
+  gateOn('gh issue create -t x', busy);
+  assert.equal(takeCalls(fakeGh).length, 1, "GitHub's SSH-over-443 host is GitHub (review 3)");
+  assert.deepEqual(takeCalls(fakeGlab), []);
+  gitIn(busy, 'remote', 'set-url', 'origin', pathTools.join(scratch, 'busy repo.git'));
   setGlab([]);
 });
 
@@ -274,6 +279,11 @@ test('creations after shell keywords, in quoted substitutions, after rejected fo
     assert.equal(gateOn(commandText, busy, 'PowerShell'), 'deny', commandText);
   }
   assert.equal(gateOn('<# git switch -c x #>\nWrite-Host hi', busy, 'PowerShell'), 'silent', 'a PowerShell block comment is not a command (N7)');
+  // A commit message whose body closes the substitution early must not hide a chained creation (review 3).
+  const heredocCommit = "git commit -m \"$(cat <<'EOF'\nfix: two steps\n1) list\nEOF\n)\"";
+  assert.equal(gateOn(`${heredocCommit} && git switch -c next`, busy), 'deny', 'the chained creation is seen');
+  assert.equal(gateOn(heredocCommit, busy), 'silent', 'the commit alone creates nothing');
+  assert.equal(gateOn('git commit -m "keep $( literal" && git switch -c next', busy), 'deny', 'an unclosed $( is plain text');
   assert.equal(gateOn('echo "the $(date) is not a creation"', busy), 'silent');
 });
 
@@ -430,6 +440,17 @@ test('a configured repository missing from state is picked up again by the next 
   fileSystem.writeFileSync(pathTools.join(work, 'src.txt'), 'edit\n');
   lastmile.record({ session_id: 'dropped', hook_event_name: 'PostToolUse', tool_name: 'Edit', cwd: scratch, tool_input: { file_path: pathTools.join(work, 'src.txt') } });
   assert.equal(outcome(lastmile.stop({ session_id: 'dropped', hook_event_name: 'Stop', cwd: scratch })), 'block');
+  // A run of its test command after a drop is not a change: the run's tree becomes the starting point (review 3).
+  const both = makeRepo('dropped-run');
+  fileSystem.writeFileSync(pathTools.join(both, '.lastmile.json'), JSON.stringify({ test: ['make test'], artifact: ['make publish'] }));
+  gitIn(both, 'add', '-A');
+  gitIn(both, 'commit', '-m', 'configure');
+  lastmile.prompt({ session_id: 'dropped-run', prompt: 'go', cwd: both });
+  lastmile.updateState('dropped-run', (latest) => { delete latest.repos[both]; });
+  lastmile.record({ session_id: 'dropped-run', hook_event_name: 'PostToolUse', tool_name: 'Bash', cwd: both, tool_input: { command: 'make test' }, tool_response: {} });
+  assert.equal(lastmile.stop({ session_id: 'dropped-run', hook_event_name: 'Stop', cwd: both }), null, 'a test run alone blocks nothing');
+  fileSystem.appendFileSync(pathTools.join(both, 'src.txt'), 'after the run\n');
+  assert.equal(outcome(lastmile.stop({ session_id: 'dropped-run', hook_event_name: 'Stop', cwd: both })), 'block', 'an edit after it is still caught');
 });
 
 test('installer: proposes at session start, previews on lastmile init, writes only on lastmile init confirm', () => {
