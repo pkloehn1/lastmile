@@ -235,6 +235,76 @@ test('a pull or merge request for the current branch passes through glab and MCP
   assert.equal(gateOn('glab issue create -t x', ahead), 'deny', 'an issue beside the unpushed branch is still denied');
 });
 
+test('branches made during the session are open work while unpushed, however they were made', () => {
+  setGh([]);
+  const riders = makeRepo('riders');
+  addBranch(riders, 'old/before-session');
+  const ranIn = (cwd, sessionId = 'riders') => lastmile.record({ session_id: sessionId, hook_event_name: 'PostToolUse', tool_name: 'Bash', cwd,
+    tool_input: { command: './scripts/new-branch.sh' }, tool_response: { stdout: '', stderr: '' } });
+  const gateIn = (cwd, toolInput, extra = {}) => lastmile.gate({ session_id: 'riders', tool_name: 'Bash', tool_input: toolInput, cwd, permission_mode: 'default', ...extra });
+  const reasonOf = (response) => response.hookSpecificOutput.permissionDecisionReason;
+  const newBranch = { command: 'git switch -c fix/next' };
+  const pushToBare = (...branches) => {
+    gitIn(riders, 'remote', 'set-url', 'origin', pathTools.join(scratch, 'riders.git'));
+    gitIn(riders, 'push', 'origin', ...branches);
+    gitIn(riders, 'remote', 'set-url', 'origin', githubOrigin('riders'));
+  };
+
+  assert.equal(ranIn(riders), null, 'the first call seen in a repository takes the baseline');
+  // A helper script the gate cannot parse: the branch appears between two recorded calls, and HEAD ends detached.
+  addBranch(riders, 'chore/by-script');
+  gitIn(riders, 'checkout', '--detach');
+  assert.equal(ranIn(riders), null);
+  const denial = gateIn(riders, newBranch);
+  assert.equal(outcome(denial), 'deny');
+  assert.match(reasonOf(denial), /^ {2}- chore\/by-script \(created this session, 1 unpushed commit\)$/m);
+  assert.doesNotMatch(reasonOf(denial), /old\/before-session/, 'a branch that existed at the baseline is never listed');
+  assert.ok(reasonOf(denial).includes(['Ride-along test:',
+    '  Same deploy unit as an open branch, no riskier than it, and reverts alone?',
+    '  Commit it there as its own commit. If not, the user can let one creation through.', '', 'Choices:'].join('\n')),
+  'the denial states the ride-along test after the list');
+  assert.match(reasonOf(gateIn(riders, newBranch, { agent_id: 'worker' })), /created this session[\s\S]*Ride-along test:[\s\S]*For the subagent:/);
+
+  // A merge or pull request whose source is that branch is its own request, not a second piece of work.
+  const requestFor = (toolName, toolInput) => outcome(gateIn(riders, toolInput, { tool_name: toolName }));
+  assert.equal(requestFor('mcp__gitlab-local__create_merge_request', { project_id: 'g/r', source_branch: 'chore/by-script' }), 'silent');
+  assert.equal(requestFor('mcp__github__create_pull_request', { owner: 'lastmile-test', repo: 'riders', head: 'lastmile-test:chore/by-script' }), 'silent');
+  assert.equal(requestFor('mcp__gitlab-local__create_merge_request', { project_id: 'g/r', source_branch: 'fix/another' }), 'deny');
+
+  // Linked worktrees share refs: a branch made in one is seen from the main worktree, and does not become a baseline of its own.
+  const linked = pathTools.join(scratch, 'riders-linked');
+  gitIn(riders, 'worktree', 'add', '-b', 'wt/linked', linked);
+  fileSystem.writeFileSync(pathTools.join(linked, 'linked.txt'), 'linked\n');
+  gitIn(linked, 'add', '-A');
+  gitIn(linked, 'commit', '-m', 'work in a linked worktree');
+  assert.equal(ranIn(linked), null);
+  assert.match(reasonOf(gateIn(riders, newBranch)), /^ {2}- wt\/linked \(created this session, 1 unpushed commit\)$/m);
+  const fromLinked = reasonOf(gateIn(linked, newBranch));
+  assert.match(fromLinked, /wt\/linked \(current branch, 1 unpushed commit\)/);
+  assert.match(fromLinked, /chore\/by-script \(created this session/);
+  assert.doesNotMatch(fromLinked, /wt\/linked \(created this session/, 'the current branch is listed once');
+
+  pushToBare('chore/by-script', 'wt/linked');
+  assert.equal(outcome(gateIn(riders, newBranch)), 'silent', 'pushed: no unpushed commits, so not open work');
+
+  // Session start takes the baseline too, so a branch made by the very first call is seen.
+  lastmile.session({ session_id: 'riders-start', cwd: riders, source: 'startup' });
+  addBranch(riders, 'chore/first-call');
+  gitIn(riders, 'checkout', '--detach');
+  assert.match(reasonOf(gateIn(riders, newBranch, { session_id: 'riders-start' })), /chore\/first-call \(created this session, 1 unpushed commit\)/);
+  assert.equal(outcome(gateIn(riders, newBranch, { session_id: 'riders-unseen' })), 'silent', 'a session that never saw the repository has no baseline, so lists nothing');
+
+  // The bookkeeping never fails the tool call: no repository, no directory, or a .git that git cannot read.
+  const outsideGit = fileSystem.mkdtempSync(pathTools.join(operatingSystem.tmpdir(), 'lastmile-nogit-'));
+  fileSystem.mkdirSync(pathTools.join(outsideGit, 'broken'));
+  fileSystem.writeFileSync(pathTools.join(outsideGit, 'broken', '.git'), 'not a git directory\n');
+  for (const cwd of [outsideGit, pathTools.join(outsideGit, 'broken'), pathTools.join(outsideGit, 'gone')]) {
+    assert.equal(ranIn(cwd, 'riders-nogit'), null, cwd);
+  }
+  assert.equal(lastmile.loadState('riders-nogit').branch_baselines, undefined, 'nothing is stored where there is no repository');
+  fileSystem.rmSync(outsideGit, { recursive: true, force: true });
+});
+
 test('GitLab: your open merge requests are open work, read with one glab call; GitHub remotes never call glab', () => {
   const gitlab = makeRepo('gitlab-remote');
   gitIn(gitlab, 'remote', 'set-url', 'origin', 'ssh://git@gitlab.example.invalid:2222/group/repo.git');
@@ -825,6 +895,8 @@ test('refusals are short labelled sections: blank lines between them, no line ne
   assert.equal(denial.hookSpecificOutput.permissionDecisionReason, [
     'Not created: branch', `Repository: ${busy}`, '',
     'Open work:', '  - feat/open (PR #7: A very long pull request title that would wrap…)', '',
+    'Ride-along test:', '  Same deploy unit as an open branch, no riskier than it, and reverts alone?',
+    '  Commit it there as its own commit. If not, the user can let one creation through.', '',
     'Choices:', '  1. Put this work on the open branch as its own commit:', '     git switch feat/open',
     '  2. Create it anyway: the user says so, or types /lastmile:split', '',
     'For Claude:', '  Stop and tell the user the two choices in plain words.',
