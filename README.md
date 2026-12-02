@@ -114,17 +114,30 @@ the target repository's open work. The commands it recognises:
 
 A merge request is treated as a pull request throughout, so one for the current
 branch passes through `glab` and through either MCP tool, just as
-`gh pr create` does.
+`gh pr create` does. An MCP `create_merge_request` or `create_pull_request`
+whose source branch (`source_branch`, or GitHub's `head`) is a branch made
+this session passes the same way.
 
-Open work is either of:
+Open work is any of:
 
 - an open pull request of yours on GitHub (`gh pr list --author @me`), or an
   open merge request of yours on GitLab (below);
-- unpushed commits on the current branch, unless it is the default branch.
-  Unpushed means:
-  - past its upstream;
-  - with no upstream, on no remote branch;
-  - with no remote at all, not on the default branch.
+- unpushed commits on the current branch, unless it is the default branch;
+- unpushed commits on a branch made this session, however it was made: by a
+  command the gate parses, by a script or helper it cannot, from a detached
+  HEAD, or in another worktree of the same repository.
+
+Unpushed means:
+- past its upstream;
+- with no upstream, on no remote branch;
+- with no remote at all, not on the default branch.
+
+A branch made this session is one that was not there at the session's first
+look at the repository. `session` takes that look for the repository it starts
+in, and `record` takes it the first time a Bash or PowerShell call runs in any
+other. Linked worktrees share one list, keyed by git's common directory, so a
+branch made in one worktree is seen from the main one. A branch with no
+unpushed commits is not open work.
 
 The forge is chosen from `origin`. A dotted host other than `github.com` or one
 of its subdomains (such as `ssh.github.com`, GitHub's SSH over port 443) is
@@ -184,7 +197,8 @@ another one is open, and an unsigned `gh` or `glab` could not create it anyway.
 A GitHub Enterprise host is not `github.com`, so it is read with `glab`, which
 fails there and denies. So does any other forge on a dotted host.
 
-Old local branches and backup branches are not open work. A branch that already
+Local branches and backup branches that were there before the session are not
+open work unless current. A branch that already
 exists, such as with `git checkout -B main origin/main`, creates nothing.
 
 The gate reads command structure, not text. Its tokenizer understands:
@@ -203,7 +217,7 @@ So a `grep`, `echo`, commit message or here-document that mentions
 
 | Who | What happens, and the way forward |
 |---|---|
-| Main session | Denied. The reason starts "Not created:", lists what is open, and tells the model to stop and tell you, in plain words, what is open and what your choices are: put the work on the open branch (`git switch <branch>`), or create it anyway. The model may re-send the command prefixed with `LASTMILE_SPLIT=1` (PowerShell: `$env:LASTMILE_SPLIT=1;`) only after you say so in your own words, and you then confirm at the permission prompt, which stays the control. Where no prompt can reach you (see [Commands](#commands)), the prefix is denied. Or you type `/lastmile:split` (or `lastmile split ok`). |
+| Main session | Denied. The reason starts "Not created:", lists what is open, states the ride-along test when an open branch is listed, and tells the model to stop and tell you, in plain words, what is open and what your choices are: put the work on the open branch (`git switch <branch>`), or create it anyway. The model may re-send the command prefixed with `LASTMILE_SPLIT=1` (PowerShell: `$env:LASTMILE_SPLIT=1;`) only after you say so in your own words, and you then confirm at the permission prompt, which stays the control. Where no prompt can reach you (see [Commands](#commands)), the prefix is denied. Or you type `/lastmile:split` (or `lastmile split ok`). |
 | Subagent | Denied, with no override. The subagent reports to its caller what it would have created. You can allow subagent creations for a session started with `LASTMILE_SUBAGENT_CREATE=allow`. |
 
 Every refusal and prompt is set out as short labelled sections with a blank
@@ -216,6 +230,11 @@ Repository: C:\work\shop
 
 Open work:
   - feat/cart (PR #7: Cart totals round per line, not per…)
+  - fix/vat-label (created this session, 2 unpushed commits)
+
+Ride-along test:
+  Same deploy unit as an open branch, no riskier than it, and reverts alone?
+  Commit it there as its own commit. If not, the user can let one creation through.
 
 Choices:
   1. Put this work on the open branch as its own commit:
@@ -302,9 +321,9 @@ then, so a run alone blocks nothing.
 ### The skill's core at session start and in every subagent (`session`, `subagent`)
 
 `session` (`SessionStart`: startup, resume, clear, compact) and `subagent`
-(`SubagentStart`) inject the `Core` section of `SKILL.md`. It holds the eight
+(`SubagentStart`) inject the `Core` section of `SKILL.md`. It holds the nine
 rungs, the no-branch rule, the report rule and the banned sentences. It is about
-2 KB, well under Claude Code's 10,000-character cap on hook output; anything
+3.5 KB, well under Claude Code's 10,000-character cap on hook output; anything
 past 9,000 characters is cut with a visible note.
 
 If your settings already load the skill at session start, remove that entry so
@@ -402,9 +421,9 @@ harmless:
 | Id | Event | Does |
 |---|---|---|
 | `gate` | PreToolUse | Denies a new branch, issue or pull request beside open work; answers the model's control form; denies the model a Skill call for `/lastmile:off`, `split` and `init-confirm` |
-| `record` | PostToolUse | Records successful, unmasked runs of `.lastmile.json` commands, and applies a control action for the one call the gate answered |
+| `record` | PostToolUse | Records successful, unmasked runs of `.lastmile.json` commands; stores a repository's local branches at the session's first shell call there; applies a control action for the one call the gate answered |
 | `stop` | Stop | Blocks a main-session turn once when the tree changed and those commands have not run since |
-| `session` | SessionStart | Injects the core, and proposes `/lastmile:init` |
+| `session` | SessionStart | Injects the core, proposes `/lastmile:init`, and stores the starting repository's local branches |
 | `subagent` | SubagentStart | Injects the core into each subagent |
 | `prompt` | UserPromptSubmit | Counts turns, takes each configured repository's starting tree, and consumes your typed phrases |
 | `expand` | UserPromptExpansion | Carries out a `/lastmile:<action>` you type, and gives the model the outcome |
@@ -433,10 +452,10 @@ lastmile depends on nothing from ECC, and they coexist:
 | ECC | What lastmile does | What you do |
 |---|---|---|
 | `/pr`, `/prp-pr` (`git push -u origin HEAD`, then `gh pr create`) | A pull request for the current branch passes. One beside another open pull request of yours is denied. | Type `/lastmile:split` when that is meant |
-| `/prp-implement` (on a clean main, `git checkout -b feat/{plan-name}`) | Passes, unless you have open pull requests or unpushed commits on the current branch | The same |
+| `/prp-implement` (on a clean main, `git checkout -b feat/{plan-name}`) | Passes, unless you have open pull requests, or unpushed commits on the current branch or on a branch made this session | The same |
 | `/santa-loop` (`git push -u origin HEAD` once both reviewers pass) | Nothing to check: a push creates no branch, issue or pull request | Nothing |
 | `/loop-start` | Nothing to check: it prints the commands that start a loop and creates nothing itself. A creation inside the loop meets the rules above. | The same as above |
-| `scripts/orchestrate-worktrees.js` (run by `/multi-workflow`, or `npm run orchestrate:tmux`) | Its Node code runs `git worktree add -b` itself, which the gate never sees. Each worker runs the plan's own launcher command in a tmux pane. When that command starts Claude Code, the worker is a separate session under the main-session rule. | Nothing; set `LASTMILE_SUBAGENT_CREATE=allow` only if Agent-tool subagents must branch |
+| `scripts/orchestrate-worktrees.js` (run by `/multi-workflow`, or `npm run orchestrate:tmux`) | Its Node code runs `git worktree add -b` itself, which the gate never sees at the time. When the main session started it, each worker branch with unpushed commits then counts as open work there. Each worker runs the plan's own launcher command in a tmux pane. When that command starts Claude Code, the worker is a separate session under the main-session rule. | Nothing; set `LASTMILE_SUBAGENT_CREATE=allow` only if Agent-tool subagents must branch |
 
 The commands in this table were read from ECC 2.2.3, at these places:
 - `commands/pr.md` and `commands/prp-pr.md`, lines 88 and 137;
@@ -458,9 +477,19 @@ These stay with the text, because only judgement can apply them:
 
 - the avoidance test, the stop rule, rungs 2 to 7, and the self-signal;
 - the banned sentences;
-- whether a split you approve is really separate work.
+- whether a split you approve is really separate work;
+- the ride-along judgment itself (rung 9): deploy unit, risk and
+  revertability are not machine-checked. The hook only makes branches made
+  this session visible while they are unpushed, and prints the test in the
+  denial.
 
 Ways round that remain, so you can watch for them:
+
+- **A branch made by a script is seen after the call that made it, not
+  before,** so the first such creation is never denied. Only the next creation
+  beside it is.
+- **Branches made before the session started** are not counted unless current.
+  Nor are branches made in a repository before the session's first look at it.
 
 - **Commands the tokenizer cannot see:** a script file, `python -c "subprocess.run([...])"`,
   `git push origin HEAD:refs/heads/new`, a git alias (`git -c alias.nb="switch -c" nb x`),
@@ -471,7 +500,7 @@ Ways round that remain, so you can watch for them:
 - **A GitLab on a dotless host,** such as `localhost`, is read with `gh`, which
   fails there with the same result.
 - **A repository with no origin, or a local-path origin,** makes no forge call,
-  so only its unpushed commits count.
+  so only unpushed commits count.
 - **PowerShell subexpressions inside double quotes,** such as
   `Write-Host "$(git switch -c x)"`, are not read. Nor is a Bash substitution
   inside double quotes that cannot be parsed.
@@ -515,9 +544,16 @@ or opens a new branch, issue or merge request:
 7. Am I doing large work to avoid small work?
 8. Am I opening a new branch, issue or merge request while an open one is
    coupled to this work?
+9. Am I opening a branch for a small change found along the way?
 
 **A bundle test** with an explicit split rule, so "does this belong in this
 change?" has an answer rather than an instinct.
+
+**A ride-along test** for small changes found along the way and coupled to
+nothing: one that shares the open branch's deploy unit, is no riskier and
+reverts alone goes on that branch as its own commit, not on a branch of its
+own. A list of findings is grouped before any of it becomes an issue or a
+branch.
 
 **A stop rule** — the counterweight, so finishing never becomes licence to keep
 going. Before replacing, rewriting or deleting anything: *was this rewrite the
