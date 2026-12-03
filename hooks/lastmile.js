@@ -750,13 +750,20 @@ function openWork(creation, repo, startedAt, sessionId = '') {
   }
   const sameRepo = !creation.repoSlug || originUrl.includes(creation.repoSlug.toLowerCase().replace(/\.git$/, ''));
   const defaultRef = repo ? git(repo, ['symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD'], remaining()).output.trim() : '';
-  const local = new Map((sameRepo && repo ? branchRefs(repo, remaining()) || [] : []).map((ref) => [ref.name, ref]));
+  const refs = sameRepo && repo ? branchRefs(repo, remaining()) : [];
+  const local = new Map((refs || []).map((ref) => [ref.name, ref]));
   const defaultBranch = defaultRef.split('/').slice(1).join('/') || (!local.has('main') && local.has('master') ? 'master' : 'main');
   const hasRemote = sameRepo && git(repo, ['remote'], remaining()).output.trim() !== '';
   // Unpushed: past its upstream; with no upstream, on no remote branch; with no remote, not on the default branch.
   // A configured upstream that is gone was pushed once (squash-merged and pruned), so it counts nothing. Only commits
   // of the branch's own count: none reachable from HEAD or from the request's source branch.
   const unpushed = (branch) => {
+    // The branch listing failed: count the current branch from its own upstream or the remotes, as a listing-free read can.
+    if (!refs && branch === currentBranch) {
+      const hasUpstream = git(repo, ['rev-parse', '-q', '--verify', '@{upstream}'], remaining()).status === 0;
+      const range = hasUpstream ? ['@{upstream}..HEAD'] : hasRemote ? ['HEAD', '--not', '--remotes'] : [`${defaultBranch}..HEAD`];
+      return Number(git(repo, ['rev-list', '--count', ...range], remaining()).output.trim()) || 0;
+    }
     const ref = local.get(branch);
     if (!ref || ref.track === '[gone]') return 0;
     let base = [];

@@ -223,6 +223,21 @@ test('unpushed commits count without origin/HEAD and without any remote (N4)', (
   assert.equal(gateOn('gh issue create -t x', noRemote), 'silent', 'the default branch is not open work');
 });
 
+test('the current branch’s unpushed commits still count when the branch listing fails', () => {
+  setGh([]);
+  const failing = makeRepo('listing-fails');
+  addBranch(failing, 'work/listing', true);
+  const realSpawn = childProcess.spawnSync;
+  childProcess.spawnSync = (program, spawnArguments, ...rest) => (spawnArguments.includes('for-each-ref')
+    ? { status: 1, stdout: '', stderr: 'stubbed failure' } : realSpawn(program, spawnArguments, ...rest));
+  try {
+    const denial = lastmile.gate({ session_id: 'listing', tool_name: 'Bash', tool_input: { command: 'gh issue create -t x' }, cwd: failing });
+    assert.match(denial.hookSpecificOutput.permissionDecisionReason, /work\/listing \(current branch, 1 unpushed commit\)/);
+  } finally {
+    childProcess.spawnSync = realSpawn;
+  }
+});
+
 test('a pull or merge request for the current branch passes through glab and MCP as through gh (N5)', () => {
   setGh([]);
   const ahead = pathTools.join(scratch, 'ahead');
