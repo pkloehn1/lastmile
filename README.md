@@ -114,30 +114,41 @@ the target repository's open work. The commands it recognises:
 
 A merge request is treated as a pull request throughout, so one for the current
 branch passes through `glab` and through either MCP tool, just as
-`gh pr create` does. An MCP `create_merge_request` or `create_pull_request`
-whose source branch (`source_branch`, or GitHub's `head`) is a branch made
-this session passes the same way.
+`gh pr create` does, unless another branch made this session has unpushed
+commits of its own. An MCP `create_merge_request` or `create_pull_request`
+that names its source branch (`source_branch`, or GitHub's `head`) is that
+branch's own request instead: the source passes, and the current branch counts
+as open work like any other.
 
 Open work is any of:
 
 - an open pull request of yours on GitHub (`gh pr list --author @me`), or an
   open merge request of yours on GitLab (below);
 - unpushed commits on the current branch, unless it is the default branch;
-- unpushed commits on a branch made this session, however it was made: by a
-  command the gate parses, by a script or helper it cannot, from a detached
-  HEAD, or in another worktree of the same repository.
+- unpushed commits of its own on a branch made this session, however it was
+  made: by a command the gate parses, by a script or helper it cannot, from a
+  detached HEAD, or in another worktree of the same repository.
 
 Unpushed means:
 - past its upstream;
 - with no upstream, on no remote branch;
 - with no remote at all, not on the default branch.
 
+A branch whose configured upstream is gone (pushed, then merged and pruned) was
+pushed once and counts nothing. For a branch made this session, only commits of
+its own count: none reachable from the current HEAD or from the request's
+source branch. So a placeholder branch made at the current HEAD counts nothing,
+and a branch stacked on another counts only the commits it adds.
+
 A branch made this session is one that was not there at the session's first
 look at the repository. `session` takes that look for the repository it starts
 in, and `record` takes it the first time a Bash or PowerShell call runs in any
-other. Linked worktrees share one list, keyed by git's common directory, so a
-branch made in one worktree is seen from the main one. A branch with no
-unpushed commits is not open work.
+other. Branches made by that first call, including the call's own, become part
+of the list. Only the call's working directory is looked at: a `git -C` into
+another repository does not take that repository's list. Linked worktrees
+share one list, keyed by git's common directory, so a branch made in one
+worktree is seen from the main one. A branch with no unpushed commits is not
+open work.
 
 The forge is chosen from `origin`. A dotted host other than `github.com` or one
 of its subdomains (such as `ssh.github.com`, GitHub's SSH over port 443) is
@@ -217,7 +228,7 @@ So a `grep`, `echo`, commit message or here-document that mentions
 
 | Who | What happens, and the way forward |
 |---|---|
-| Main session | Denied. The reason starts "Not created:", lists what is open, states the ride-along test when an open branch is listed, and tells the model to stop and tell you, in plain words, what is open and what your choices are: put the work on the open branch (`git switch <branch>`), or create it anyway. The model may re-send the command prefixed with `LASTMILE_SPLIT=1` (PowerShell: `$env:LASTMILE_SPLIT=1;`) only after you say so in your own words, and you then confirm at the permission prompt, which stays the control. Where no prompt can reach you (see [Commands](#commands)), the prefix is denied. Or you type `/lastmile:split` (or `lastmile split ok`). |
+| Main session | Denied. The reason starts "Not created:", lists what is open, states the ride-along test when an open branch is listed, and tells the model to stop and tell you, in plain words, what is open and what your choices are: put the work on the open branch (`git switch <branch>`, or the path of the worktree that has it checked out), or create it anyway. The model may re-send the command prefixed with `LASTMILE_SPLIT=1` (PowerShell: `$env:LASTMILE_SPLIT=1;`) only after you say so in your own words, and you then confirm at the permission prompt, which stays the control. Where no prompt can reach you (see [Commands](#commands)), the prefix is denied. Or you type `/lastmile:split` (or `lastmile split ok`). |
 | Subagent | Denied, with no override. The subagent reports to its caller what it would have created. You can allow subagent creations for a session started with `LASTMILE_SUBAGENT_CREATE=allow`. |
 
 Every refusal and prompt is set out as short labelled sections with a blank
@@ -233,7 +244,8 @@ Open work:
   - fix/vat-label (created this session, 2 unpushed commits)
 
 Ride-along test:
-  Same deploy unit as an open branch, no riskier than it, and reverts alone?
+  Found doing this work, same deploy unit as an open branch, no riskier,
+  switches nothing on, reverts alone, verified?
   Commit it there as its own commit. If not, the user can let one creation through.
 
 Choices:
@@ -451,7 +463,7 @@ lastmile depends on nothing from ECC, and they coexist:
 
 | ECC | What lastmile does | What you do |
 |---|---|---|
-| `/pr`, `/prp-pr` (`git push -u origin HEAD`, then `gh pr create`) | A pull request for the current branch passes. One beside another open pull request of yours is denied. | Type `/lastmile:split` when that is meant |
+| `/pr`, `/prp-pr` (`git push -u origin HEAD`, then `gh pr create`) | A pull request for the current branch passes, unless another branch made this session has unpushed commits of its own. One beside another open pull request of yours is denied. | Type `/lastmile:split` when that is meant |
 | `/prp-implement` (on a clean main, `git checkout -b feat/{plan-name}`) | Passes, unless you have open pull requests, or unpushed commits on the current branch or on a branch made this session | The same |
 | `/santa-loop` (`git push -u origin HEAD` once both reviewers pass) | Nothing to check: a push creates no branch, issue or pull request | Nothing |
 | `/loop-start` | Nothing to check: it prints the commands that start a loop and creates nothing itself. A creation inside the loop meets the rules above. | The same as above |
@@ -486,8 +498,13 @@ These stay with the text, because only judgement can apply them:
 Ways round that remain, so you can watch for them:
 
 - **A branch made by a script is seen after the call that made it, not
-  before,** so the first such creation is never denied. Only the next creation
-  beside it is.
+  before,** so the first such creation is never denied. A creation the gate
+  cannot parse, such as another run of the same script, is never denied
+  either. Only the next creation the gate parses beside it is: `git switch -c`,
+  a `gh` or `glab` create, or an MCP create.
+- **Branches cut one after another by runs of a repository's own script,** the
+  pattern in the skill's Gate 9 record, are never stopped as each is made; that
+  pattern is still covered only by the skill text.
 - **Branches made before the session started** are not counted unless current.
   Nor are branches made in a repository before the session's first look at it.
 
