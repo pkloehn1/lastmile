@@ -115,8 +115,8 @@ these hold:**
    review of this branch. Not something the user asked for as its own piece of
    work.
 2. **Same deploy unit** — it ships by the same deploy, restart or release as the
-   open branch (the same service, stack, role or package), or it changes a file
-   the open branch already changes.
+   open branch (the same service, stack, role or package; a file the open
+   branch already changes counts only within that unit).
 3. **No riskier than its host** — it cannot fail in a way the host cannot, and
    it does not switch anything on for the first time: a control taking effect,
    access being removed, a default changing for users. A riskier change gets
@@ -259,9 +259,10 @@ pull request, run these in order and fix the first that fires:
 8. **Am I opening a branch, issue or pull request beside open work?** Put the
    work on the open branch. A hook denies the creation; a subagent reports
    what it would have created to its caller instead.
-9. **Am I opening a branch for a small change found along the way?** Same
-   deploy unit as an open branch, no riskier, reverts alone: commit it there on
-   its own. Group a list of findings before creating anything from it.
+9. **Am I opening a branch for a small change found along the way?** Found
+   doing this work, same deploy unit as an open branch, no riskier and switches
+   nothing on, reverts alone, verified: commit it there on its own. Group a
+   list of findings before creating anything from it.
 
 When you finish, state what you verified (the commands you ran and what they
 printed) and what you did not, each with its reason (no tool, no access, needs
