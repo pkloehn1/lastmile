@@ -139,6 +139,17 @@ A blanket instruction given before the list exists — "one branch for each" —
 gets one line back, once: the grouping and the number of branches it saves.
 Then do what the user says.
 
+## When to ask
+
+<!-- shared:when-to-ask:start -->
+Ask only when the answer changes what you build or whether you build it.
+Do not ask about what the task, a written rule or a reversible local step already settles: decide, say in one line what you decided, and continue.
+A list of work you wrote yourself is a proposal, not a mandate: before working items it adds beyond the request, confirm its scope with the user once, grouped, in one message.
+<!-- shared:when-to-ask:end -->
+
+The stop rule below says when to stop and ask about a rewrite; this section says
+when not to ask.
+
 ## The stop rule
 
 Finishing is not licence to keep going. Before you replace, rewrite or delete
@@ -260,6 +271,11 @@ pull request, run these in order and fix the first that fires:
    doing this work, same deploy unit as an open branch, no riskier and switches
    nothing on, reverts alone, verified: commit it there on its own. Group a
    list of findings before creating anything from it.
+
+Ask only when the answer changes what you build or whether you build it. What
+the task, a written rule or a reversible local step settles, decide, say so in
+one line and continue. A list you wrote is a proposal: confirm its scope once,
+grouped, before working items beyond the request.
 
 When you finish, state what you verified (the commands you ran and what they
 printed) and what you did not, each with its reason (no tool, no access, needs
