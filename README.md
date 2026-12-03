@@ -637,13 +637,7 @@ expectations. Each sits between marker comments and is not reworded here:
 | Ride-along conditions | `shared:ride-along` | [blastradius](https://github.com/pkloehn1/blastradius) | "The ride-along test" |
 | When to ask | `shared:when-to-ask` | [karpathy-minimalism](https://github.com/pkloehn1/karpathy-minimalism) | "When to ask" |
 
-The `validate` workflow checks this on every pull request. For each block it
-requires the markers in this repository's `SKILL.md`, fetches the sibling's
-`SKILL.md` from its `main` branch, and compares the text between the markers
-with `diff`. A difference fails the run. A sibling whose `main` has no such
-block yet gets a `::notice::` and the step passes, so the check starts to bite
-only once both sides have published the block. A change to a block therefore
-has to land in every repository that carries it.
+The `validate` workflow checks this on every pull request and once a week (Mondays, 06:00 UTC). For each block it requires exactly one start marker before exactly one end marker in this repository's `SKILL.md`, fetches the sibling's `SKILL.md`, and compares the text between the markers with `diff`. A difference fails the run, as does a malformed block in the sibling. A sibling with no such block yet gets a `::notice::` and the step passes, so the check starts to bite only once both sides have published the block. The sibling's file comes from the branch with the same name as the branch under test when that exists, else from `main`: a change to a block lands by giving the branches in every repository that carries it the same name.
 
 ## Turning it off
 
