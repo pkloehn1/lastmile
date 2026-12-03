@@ -295,7 +295,7 @@ test('branches made during the session are open work while unpushed, however the
   assert.equal(outcome(gateIn(riders, newBranch, { session_id: 'riders-unseen' })), 'silent', 'a session that never saw the repository has no baseline, so lists nothing');
 
   // The bookkeeping never fails the tool call: no repository, no directory, or a .git that git cannot read.
-  const outsideGit = fileSystem.mkdtempSync(pathTools.join(operatingSystem.tmpdir(), 'lastmile-nogit-'));
+  const outsideGit = fileSystem.mkdtempSync(pathTools.join(scratch, 'nogit-'));
   fileSystem.mkdirSync(pathTools.join(outsideGit, 'broken'));
   fileSystem.writeFileSync(pathTools.join(outsideGit, 'broken', '.git'), 'not a git directory\n');
   for (const cwd of [outsideGit, pathTools.join(outsideGit, 'broken'), pathTools.join(outsideGit, 'gone')]) {
@@ -303,6 +303,125 @@ test('branches made during the session are open work while unpushed, however the
   }
   assert.equal(lastmile.loadState('riders-nogit').branch_baselines, undefined, 'nothing is stored where there is no repository');
   fileSystem.rmSync(outsideGit, { recursive: true, force: true });
+});
+
+// A shell call the gate cannot parse, as record sees it after the call ran.
+function ranScript(sessionId, cwd) {
+  return lastmile.record({ session_id: sessionId, hook_event_name: 'PostToolUse', tool_name: 'Bash', cwd,
+    tool_input: { command: './scripts/new-branch.sh' }, tool_response: { stdout: '', stderr: '' } });
+}
+
+test('a session branch counts only commits of its own: placeholders, gone upstreams, path-like names, requests', () => {
+  setGh([]);
+  const own = makeRepo('own-commits');
+  const sessionId = 'own-commits';
+  const gateWith = (toolName, toolInput) => lastmile.gate({ session_id: sessionId, tool_name: toolName, tool_input: toolInput, cwd: own, permission_mode: 'default' });
+  const reasonOf = (response) => response.hookSpecificOutput.permissionDecisionReason;
+  const viaBare = (...gitArguments) => {
+    gitIn(own, 'remote', 'set-url', 'origin', pathTools.join(scratch, 'own-commits.git'));
+    gitIn(own, ...gitArguments);
+    gitIn(own, 'remote', 'set-url', 'origin', githubOrigin('own-commits'));
+  };
+  const issue = { command: 'gh issue create -t x' };
+  ranScript(sessionId, own);
+
+  gitIn(own, 'branch', 'base-placeholder', 'origin/main');
+  assert.equal(outcome(gateWith('Bash', issue)), 'silent', 'a placeholder at a remote base holds nothing unpushed');
+
+  // Pushed with an upstream, squash-merged and pruned: the upstream is configured but gone.
+  addBranch(own, 'feat/merged');
+  viaBare('push', '-u', 'origin', 'feat/merged');
+  viaBare('push', 'origin', '--delete', 'feat/merged');
+  assert.equal(gitIn(own, 'for-each-ref', '--format=%(upstream:track)', 'refs/heads/feat/merged').trim(), '[gone]');
+  assert.equal(outcome(gateWith('Bash', issue)), 'silent', 'a branch whose upstream is gone was pushed once');
+
+  // A branch named like a directory in the working tree is still read as a branch.
+  addBranch(own, 'docs');
+  fileSystem.mkdirSync(pathTools.join(own, 'docs'));
+  fileSystem.writeFileSync(pathTools.join(own, 'docs', 'page.md'), 'page\n');
+  assert.match(reasonOf(gateWith('Bash', issue)), /^ {2}- docs \(created this session, 1 unpushed commit\)$/m);
+  gitIn(own, 'branch', '-D', 'docs');
+  fileSystem.rmSync(pathTools.join(own, 'docs'), { recursive: true, force: true });
+
+  // A placeholder at the current branch's unpushed HEAD, as harness tooling makes for a worktree.
+  addBranch(own, 'work/current', true);
+  gitIn(own, 'branch', 'worktree-placeholder');
+  assert.equal(outcome(gateWith('Bash', { command: 'gh pr create --fill' })), 'silent', "the placeholder does not block the current branch's own request");
+  const placeholder = reasonOf(gateWith('Bash', { command: 'git switch -c fix/next' }));
+  assert.match(placeholder, /work\/current \(current branch, 1 unpushed commit\)/);
+  assert.doesNotMatch(placeholder, /worktree-placeholder/, 'a branch with no commit of its own is not listed');
+
+  // A branch stacked on the current one, with a commit of its own: counted once, and it blocks the current branch's request.
+  gitIn(own, 'switch', '-c', 'work/stacked');
+  fileSystem.writeFileSync(pathTools.join(own, 'stacked.txt'), 'stacked\n');
+  gitIn(own, 'add', '-A');
+  gitIn(own, 'commit', '-m', 'stacked work');
+  gitIn(own, 'switch', 'work/current');
+  const stacked = gateWith('Bash', { command: 'gh pr create --fill' });
+  assert.equal(outcome(stacked), 'deny', "a pull request for the current branch is denied beside another branch's own unpushed commit");
+  assert.match(reasonOf(stacked), /^ {2}- work\/stacked \(created this session, 1 unpushed commit\)$/m, 'only the commit the current branch lacks');
+
+  // A request that names its source exempts that branch only, never the current one.
+  gitIn(own, 'switch', '-c', 'other/side', 'main');
+  fileSystem.writeFileSync(pathTools.join(own, 'side.txt'), 'side\n');
+  gitIn(own, 'add', '-A');
+  gitIn(own, 'commit', '-m', 'side work');
+  gitIn(own, 'switch', 'work/current');
+  const named = gateWith('mcp__gitlab-local__create_merge_request', { project_id: 'g/r', source_branch: 'other/side' });
+  assert.equal(outcome(named), 'deny');
+  assert.match(reasonOf(named), /work\/current \(current branch, 1 unpushed commit\)/);
+  assert.doesNotMatch(reasonOf(named), /other\/side/);
+  assert.equal(lastmile.loadState(sessionId).common_dirs?.[own], pathTools.join(own, '.git'), 'the repository root is mapped to its common git directory');
+});
+
+test('the default branch is never a session branch, and with no remote a branch counts past the default branch', () => {
+  setGh([]);
+  const fresh = makeRepo('default-later');
+  gitIn(fresh, 'switch', '--detach');
+  gitIn(fresh, 'branch', '-D', 'main');
+  ranScript('default-later', fresh);
+  gitIn(fresh, 'switch', '-c', 'main');
+  fileSystem.writeFileSync(pathTools.join(fresh, 'local.txt'), 'local\n');
+  gitIn(fresh, 'add', '-A');
+  gitIn(fresh, 'commit', '-m', 'unpushed on main');
+  gitIn(fresh, 'switch', '--detach');
+  assert.equal(gateOn('gh issue create -t x', fresh, 'Bash', { session_id: 'default-later' }), 'silent', 'main was made this session, and is still not listed');
+
+  const local = pathTools.join(scratch, 'no-remote-session');
+  childProcess.execFileSync('git', [...GIT_IDENTITY, 'init', local], { stdio: 'ignore' });
+  fileSystem.writeFileSync(pathTools.join(local, 'README.md'), 'x\n');
+  gitIn(local, 'add', '-A');
+  gitIn(local, 'commit', '-m', 'initial');
+  ranScript('no-remote-session', local);
+  addBranch(local, 'feat/side');
+  const denial = lastmile.gate({ session_id: 'no-remote-session', tool_name: 'Bash', tool_input: { command: 'git switch -c next' }, cwd: local });
+  assert.match(denial.hookSpecificOutput.permissionDecisionReason, /^ {2}- feat\/side \(created this session, 1 unpushed commit\)$/m);
+});
+
+test('the baseline key: plain --git-common-dir resolved against the root, old-git output refused, corrupt or cached state', () => {
+  const root = pathTools.join(scratch, 'key-root');
+  assert.equal(lastmile.commonDirFrom(root, '.git\n'), pathTools.join(root, '.git'), 'relative, as git before 2.31 and a main worktree print it');
+  const absolute = pathTools.join(scratch, 'elsewhere', '.git');
+  assert.equal(lastmile.commonDirFrom(root, `${absolute.replace(/\\/g, '/')}\n`), absolute);
+  for (const unusable of ['--path-format=absolute\n.git\n', '', '\n', '-q\n', '.git\nmore\n']) {
+    assert.equal(lastmile.commonDirFrom(root, unusable), '', JSON.stringify(unusable));
+  }
+
+  setGh([]);
+  ranScript('corrupt', quiet);
+  lastmile.updateState('corrupt', (latest) => {
+    for (const key of Object.keys(latest.branch_baselines)) latest.branch_baselines[key] = 42;
+  });
+  assert.equal(gateOn('gh issue create -t x', quiet, 'Bash', { session_id: 'corrupt' }), 'silent', 'a baseline that is not a list is absent');
+  assert.equal(ranScript('corrupt', quiet), null);
+
+  // Once a baseline exists for the repository's common directory, record takes it from the cache and asks git nothing.
+  lastmile.updateState('cached', (latest) => {
+    latest.common_dirs = { [quiet]: 'cached-key' };
+    latest.branch_baselines = { 'cached-key': ['main'] };
+  });
+  ranScript('cached', quiet);
+  assert.deepEqual(Object.keys(lastmile.loadState('cached').branch_baselines), ['cached-key']);
 });
 
 test('GitLab: your open merge requests are open work, read with one glab call; GitHub remotes never call glab', () => {
@@ -662,7 +781,7 @@ test('the core carries the report rule and every banned sentence, and session st
     'worth its own sweep', 'correctly deferred to #N', 'open items I am not touching']) {
     assert.ok(flat.includes(`"${banned}"`), `banned: ${banned}`);
   }
-  const outsideGit = fileSystem.mkdtempSync(pathTools.join(operatingSystem.tmpdir(), 'lastmile-nogit-'));
+  const outsideGit = fileSystem.mkdtempSync(pathTools.join(scratch, 'nogit-'));
   const started = lastmile.session({ session_id: 'inject', cwd: outsideGit, source: 'startup' });
   fileSystem.rmSync(outsideGit, { recursive: true, force: true });
   assert.equal(started.hookSpecificOutput.additionalContext, lastmile.subagent({ session_id: 'inject' }).hookSpecificOutput.additionalContext,

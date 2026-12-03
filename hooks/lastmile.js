@@ -155,34 +155,70 @@ function repoRoot(directory) {
   }
 }
 
-// Linked worktrees share refs, so branch state is keyed by the common git directory; '' outside a repository.
-function commonGitDir(repo, timeoutMilliseconds) {
-  const found = repo ? git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir'], timeoutMilliseconds) : { status: 1 };
-  return found.status === 0 ? found.output.trim() : '';
+// Plain --git-common-dir prints a path relative to the repository root on some versions (a main worktree's `.git`),
+// and git before 2.31 echoes --path-format back as a line of output, so the answer is resolved here instead.
+function commonDirFrom(repo, output) {
+  const text = String(output).trim();
+  return !text || text.includes('\n') || text.startsWith('-') ? '' : pathTools.resolve(repo, text);
 }
 
-function localBranches(repo, timeoutMilliseconds) {
-  const listed = git(repo, ['for-each-ref', '--format=%(refname:short)', 'refs/heads/'], timeoutMilliseconds);
-  return listed.status === 0 ? listed.output.split('\n').map((name) => name.trim()).filter(Boolean) : null;
+// Linked worktrees share refs, so branch state is keyed by the common git directory; '' outside a repository.
+function commonGitDir(repo, timeoutMilliseconds) {
+  const found = repo ? git(repo, ['rev-parse', '--git-common-dir'], timeoutMilliseconds) : { status: 1 };
+  return found.status === 0 ? commonDirFrom(repo, found.output) : '';
+}
+
+// Local branches with their upstream and its state (`[gone]` once a configured upstream no longer exists); null on failure.
+function branchRefs(repo, timeoutMilliseconds) {
+  const listed = git(repo, ['for-each-ref', '--format=%(refname)%09%(upstream)%09%(upstream:track)', 'refs/heads/'], timeoutMilliseconds);
+  if (listed.status !== 0) return null;
+  return listed.output.split('\n').filter((line) => line.startsWith('refs/heads/')).map((line) => {
+    const [refName, upstream, track] = line.replace(/\r$/, '').split('\t');
+    return { name: refName.slice('refs/heads/'.length), upstream: upstream || '', track: track || '' };
+  });
+}
+
+function plainObject(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+}
+
+// The stored baseline for a common directory, or null when there is none or it is not a list.
+function storedBaseline(state, key) {
+  const baseline = key ? plainObject(state.branch_baselines)[key] : null;
+  return Array.isArray(baseline) ? baseline : null;
+}
+
+function cachedCommonDir(state, repo) {
+  const key = plainObject(state.common_dirs)[repo];
+  return typeof key === 'string' ? key : '';
 }
 
 // The first look at a repository in a session stores its local branches; any branch not in that list was made during
-// the session, however it was made. Bookkeeping only: a failure here never touches the tool call.
+// the session, however it was made. The root's common directory is cached, so a later call asks git nothing.
+// Bookkeeping only: a failure here never touches the tool call.
 function takeBranchBaseline(sessionId, directory) {
   try {
     const repo = repoRoot(directory);
-    const key = commonGitDir(repo, 3000);
-    if (!key || (loadState(sessionId).branch_baselines || {})[key]) return;
-    const branches = localBranches(repo, 3000);
-    if (branches) updateState(sessionId, (latest) => { latest.branch_baselines = { [key]: branches, ...(latest.branch_baselines || {}) }; });
+    if (!repo) return;
+    const state = loadState(sessionId);
+    const cached = cachedCommonDir(state, repo);
+    if (storedBaseline(state, cached)) return;
+    const key = cached || commonGitDir(repo, 3000);
+    if (!key) return;
+    const branches = storedBaseline(state, key) || branchRefs(repo, 3000)?.map((ref) => ref.name);
+    if (!branches) return;
+    updateState(sessionId, (latest) => {
+      latest.branch_baselines = { ...plainObject(latest.branch_baselines), [key]: storedBaseline(latest, key) || branches };
+      latest.common_dirs = { ...plainObject(latest.common_dirs), [repo]: key };
+    });
   } catch (error) { /* see above */ }
 }
 
 // Local branches that exist now and were not there at the session's first look at this repository.
-function sessionBranches(sessionId, repo, timeoutMilliseconds) {
-  const baseline = (loadState(sessionId).branch_baselines || {})[commonGitDir(repo, timeoutMilliseconds)];
-  if (!baseline) return [];
-  return (localBranches(repo, timeoutMilliseconds) || []).filter((branch) => !baseline.includes(branch));
+function sessionBranches(sessionId, repo, branchNames, timeoutMilliseconds) {
+  const state = loadState(sessionId);
+  const baseline = storedBaseline(state, cachedCommonDir(state, repo) || commonGitDir(repo, timeoutMilliseconds));
+  return baseline ? branchNames.filter((branch) => !baseline.includes(branch)) : [];
 }
 
 // The commands in .lastmile.json: an array, null when there is no file, or an error message.
@@ -705,31 +741,40 @@ function openWork(creation, repo, startedAt, sessionId = '') {
   let listed = { requests: [] };
   if (creation.repoSlug || !localOrigin) listed = onGitHub ? listGitHub(creation, repo, remaining) : listGitLab(repo, host, remaining);
   if (!listed.requests) unread = { label: listed.label, cause: listed.cause };
+  // A pull request is its source branch's own: the one the tool input names, else the current branch.
+  const source = creation.kind === 'pull request' ? creation.sourceBranch || '' : '';
+  const ownRequest = (branch) => creation.kind === 'pull request' && branch === (source || currentBranch);
   for (const request of listed.requests || []) {
-    if (creation.kind === 'pull request' && request.branch === currentBranch) continue;
+    if (ownRequest(request.branch)) continue;
     items.push({ branch: request.branch, line: `${request.branch} (${request.reference}: ${cutTitle(request.title)})` });
   }
   const sameRepo = !creation.repoSlug || originUrl.includes(creation.repoSlug.toLowerCase().replace(/\.git$/, ''));
   const defaultRef = repo ? git(repo, ['symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD'], remaining()).output.trim() : '';
-  const hasLocal = (branch) => git(repo, ['rev-parse', '-q', '--verify', `refs/heads/${branch}`], remaining()).status === 0;
-  const defaultBranch = defaultRef.split('/').slice(1).join('/') || (repo && !hasLocal('main') && hasLocal('master') ? 'master' : 'main');
-  // Unpushed: past its upstream; with no upstream, on no remote branch; with no remote, not on the default branch.
+  const local = new Map((sameRepo && repo ? branchRefs(repo, remaining()) || [] : []).map((ref) => [ref.name, ref]));
+  const defaultBranch = defaultRef.split('/').slice(1).join('/') || (!local.has('main') && local.has('master') ? 'master' : 'main');
   const hasRemote = sameRepo && git(repo, ['remote'], remaining()).output.trim() !== '';
+  // Unpushed: past its upstream; with no upstream, on no remote branch; with no remote, not on the default branch.
+  // A configured upstream that is gone was pushed once (squash-merged and pruned), so it counts nothing. Only commits
+  // of the branch's own count: none reachable from HEAD or from the request's source branch.
   const unpushed = (branch) => {
-    let range = [];
-    if (git(repo, ['rev-parse', '-q', '--verify', `${branch}@{upstream}`], remaining()).status === 0) range = [`${branch}@{upstream}..${branch}`];
-    else if (hasRemote) range = [branch, '--not', '--remotes'];
-    else if (hasLocal(defaultBranch)) range = [`${defaultBranch}..${branch}`];
-    return range.length ? Number(git(repo, ['rev-list', '--count', ...range], remaining()).output.trim()) : 0;
+    const ref = local.get(branch);
+    if (!ref || ref.track === '[gone]') return 0;
+    let base = [];
+    if (ref.upstream) base = [ref.upstream];
+    else if (hasRemote) base = ['--remotes'];
+    else if (local.has(defaultBranch)) base = [`refs/heads/${defaultBranch}`];
+    else return 0;
+    if (branch !== currentBranch) base.push('HEAD');
+    if (source && source !== branch && local.has(source)) base.push(`refs/heads/${source}`);
+    return Number(git(repo, ['rev-list', '--count', `refs/heads/${branch}`, '--not', ...base, '--'], remaining()).output.trim()) || 0;
   };
   const addUnpushed = (branch, why) => {
     const ahead = items.some((item) => item.branch === branch) ? 0 : unpushed(branch);
     if (ahead > 0) items.push({ branch, line: `${branch} (${why}, ${ahead} unpushed commit${ahead === 1 ? '' : 's'})` });
   };
-  if (sameRepo && currentBranch && creation.kind !== 'pull request' && currentBranch !== defaultBranch) addUnpushed(currentBranch, 'current branch');
-  // A pull request for the current branch, or for the session branch the tool input names, is that branch's own request.
-  const ownRequest = (branch) => creation.kind === 'pull request' && (branch === currentBranch || branch === creation.sourceBranch);
-  for (const branch of sameRepo && repo ? sessionBranches(sessionId, repo, remaining()) : []) {
+  if (currentBranch && !ownRequest(currentBranch) && currentBranch !== defaultBranch) addUnpushed(currentBranch, 'current branch');
+  for (const branch of local.size ? sessionBranches(sessionId, repo, [...local.keys()], remaining()) : []) {
+    if (remaining() < 100) break; // out of time: what was counted so far stands
     if (!ownRequest(branch) && branch !== defaultBranch) addUnpushed(branch, 'created this session');
   }
   return { items, unread };
@@ -1277,4 +1322,4 @@ if (require.main === module && process.argv[2] === 'control') {
 }
 
 module.exports = { main, ROLES, tokenize, splitStages, recognise, gate, record, stop, session, subagent, prompt, expand, skillCore,
-  detectTestCommands, initRefusal, fingerprint, turnKey, loadState, updateState, openWork, runCommand, CORE_CHARACTER_CAP };
+  detectTestCommands, initRefusal, fingerprint, turnKey, loadState, updateState, openWork, runCommand, commonDirFrom, CORE_CHARACTER_CAP };
