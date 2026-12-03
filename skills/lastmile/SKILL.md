@@ -47,9 +47,10 @@ issue or merge request, run in order. Stop at the first that fires and fix it.
    before filing. Work that documents, tests, enforces or configures what an open
    branch ships goes on that branch, as its own commits under its own issue.
 9. **Am I opening a branch for a small change found along the way?** Apply the
-   ride-along test. Same deploy unit, no riskier than its host, revertable
-   alone: it rides on the open branch as its own commit. A list of findings is
-   grouped before any of it becomes an issue or a branch.
+   ride-along test. Found doing this work, same deploy unit, no riskier than
+   its host, reverts alone, verified: it rides on the open branch as its own
+   commit. A list of findings is grouped before any of it becomes an issue or a
+   branch.
 
 If nothing fires, you are done. Say so plainly, without hedging.
 
@@ -105,34 +106,30 @@ nothing. Asserting it costs a round trip and reads as malicious compliance.
 
 ## The ride-along test
 
-The bundle test is about coupling; this one is about cost. A small change found
-while doing other work, coupled to nothing, still costs a branch, an issue, a
+The bundle test is about coupling; this one is about cost. A small change
+found along the way, coupled to nothing, still costs a branch, an issue, a
 review, a pipeline, a rebase for every sibling that touches the same file, and
-a deploy. **Put it on the open branch, as its own typed commit, when all of
-these hold:**
+a deploy.
 
-1. **Found while doing this work** — reading the file, running the artifact, a
-   review of this branch. Not something the user asked for as its own piece of
-   work.
-2. **Same deploy unit** — it ships by the same deploy, restart or release as the
-   open branch (the same service, stack, role or package; a file the open
-   branch already changes counts only within that unit).
-3. **No riskier than its host** — it cannot fail in a way the host cannot, and
-   it does not switch anything on for the first time: a control taking effect,
-   access being removed, a default changing for users. A riskier change gets
-   its own branch; a safe host does not vouch for it.
-4. **Revertable alone** — reverting that one commit leaves trunk coherent and
-   the host's change intact.
-5. **Finished and verified here,** with the host's checks.
+<!-- shared:ride-along:start -->
+A small change found while doing other work rides on an open branch, as its own typed commit, when all five hold:
 
-Then it gets its own commit, typed for what it is. The commit body says why the
+1. **Found doing this work.** It came out of reading the files, running the artifact or reviewing the branch, and was not asked for as a piece of work of its own.
+2. **Same deploy unit.** It ships by the same deploy, restart or release as the open branch: the same service, stack, role or package. A file the open branch already changes counts only within that unit.
+3. **No riskier than its host.** It cannot fail in a way the host cannot, and it switches nothing on for the first time: no control taking effect, no access removed, no default changing for users.
+4. **Reverts alone.** Reverting that one commit leaves trunk coherent and the host's change intact.
+5. **Finished and verified** with the host's checks.
+
+A change that fails any of the five is its own change, on its own branch.
+<!-- shared:ride-along:end -->
+
+It gets its own commit, typed for what it is. The commit body says why the
 change exists, and the pull request description lists it. No new issue, unless
 the repository requires one per commit; then file it, and the commit still
 rides.
 
-It does not ride when the user asked for it separately, when it fails 3 or 4,
-when it belongs to another deploy unit, or when the riders would outweigh the
-host. Then say so and ask in one line.
+It also does not ride when the user asked for it separately, or when the riders
+would outweigh the host. Then say so and ask in one line.
 
 **Group before creating.** When a list of findings is about to become issues and
 branches, sort it by deploy unit and risk, propose the groups in one message,
