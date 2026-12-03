@@ -260,7 +260,8 @@ test('branches made during the session are open work while unpushed, however the
   assert.match(reasonOf(denial), /^ {2}- chore\/by-script \(created this session, 1 unpushed commit\)$/m);
   assert.doesNotMatch(reasonOf(denial), /old\/before-session/, 'a branch that existed at the baseline is never listed');
   assert.ok(reasonOf(denial).includes(['Ride-along test:',
-    '  Same deploy unit as an open branch, no riskier than it, and reverts alone?',
+    '  Found doing this work, same deploy unit as an open branch, no riskier,',
+    '  switches nothing on, reverts alone, verified?',
     '  Commit it there as its own commit. If not, the user can let one creation through.', '', 'Choices:'].join('\n')),
   'the denial states the ride-along test after the list');
   assert.match(reasonOf(gateIn(riders, newBranch, { agent_id: 'worker' })), /created this session[\s\S]*Ride-along test:[\s\S]*For the subagent:/);
@@ -372,6 +373,22 @@ test('a session branch counts only commits of its own: placeholders, gone upstre
   assert.match(reasonOf(named), /work\/current \(current branch, 1 unpushed commit\)/);
   assert.doesNotMatch(reasonOf(named), /other\/side/);
   assert.equal(lastmile.loadState(sessionId).common_dirs?.[own], pathTools.join(own, '.git'), 'the repository root is mapped to its common git directory');
+});
+
+test('a denial whose first open branch is checked out in another worktree names that worktree, not git switch', () => {
+  setGh([]);
+  const main = makeRepo('held-elsewhere');
+  ranScript('held-elsewhere', main);
+  const linked = pathTools.join(scratch, 'held-elsewhere-linked');
+  gitIn(main, 'worktree', 'add', '-b', 'wt/held', linked);
+  fileSystem.writeFileSync(pathTools.join(linked, 'held.txt'), 'held\n');
+  gitIn(linked, 'add', '-A');
+  gitIn(linked, 'commit', '-m', 'work in the linked worktree');
+  const reason = lastmile.gate({ session_id: 'held-elsewhere', tool_name: 'Bash', tool_input: { command: 'git switch -c next' }, cwd: main,
+    permission_mode: 'default' }).hookSpecificOutput.permissionDecisionReason;
+  assert.ok(reason.includes(['Choices:', '  1. Put this work on the open branch as its own commit,',
+    '     in the worktree that has it checked out:', `     ${linked}`].join('\n')), reason);
+  assert.doesNotMatch(reason, /git switch wt\/held/);
 });
 
 test('the default branch is never a session branch, and with no remote a branch counts past the default branch', () => {
@@ -1014,7 +1031,8 @@ test('refusals are short labelled sections: blank lines between them, no line ne
   assert.equal(denial.hookSpecificOutput.permissionDecisionReason, [
     'Not created: branch', `Repository: ${busy}`, '',
     'Open work:', '  - feat/open (PR #7: A very long pull request title that would wrap…)', '',
-    'Ride-along test:', '  Same deploy unit as an open branch, no riskier than it, and reverts alone?',
+    'Ride-along test:', '  Found doing this work, same deploy unit as an open branch, no riskier,',
+    '  switches nothing on, reverts alone, verified?',
     '  Commit it there as its own commit. If not, the user can let one creation through.', '',
     'Choices:', '  1. Put this work on the open branch as its own commit:', '     git switch feat/open',
     '  2. Create it anyway: the user says so, or types /lastmile:split', '',
