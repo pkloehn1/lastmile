@@ -780,6 +780,16 @@ function openWork(creation, repo, startedAt, sessionId = '') {
   return { items, unread };
 }
 
+// The path of a worktree other than `repo` that has the branch checked out, where `git switch` would refuse it; else ''.
+function otherWorktreeHolding(repo, branch, timeoutMilliseconds) {
+  let worktree = '';
+  for (const line of git(repo, ['worktree', 'list', '--porcelain'], timeoutMilliseconds).output.split('\n').map((text) => text.replace(/\r$/, ''))) {
+    if (line.startsWith('worktree ')) worktree = line.slice('worktree '.length);
+    else if (line === `branch refs/heads/${branch}`) return samePath(worktree, repo) ? '' : pathTools.resolve(worktree);
+  }
+  return '';
+}
+
 function preToolAnswer(decision, reason) {
   if (gateMode() === 'remind') return { hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: reason } };
   return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: decision, permissionDecisionReason: reason } };
@@ -901,8 +911,8 @@ function decide(hookPayload, sessionId, creations) {
     const unreadSection = unread
       ? `Your open ${unread.label} could not be checked:\n${unread.cause.map((line) => `  ${line}`).join('\n')}` : '';
     const listing = sections(openSection, unreadSection);
-    const rideAlong = items.length ? 'Ride-along test:\n  Same deploy unit as an open branch, no riskier than it, and reverts alone?\n'
-      + '  Commit it there as its own commit. If not, the user can let one creation through.' : '';
+    const rideAlong = items.length ? 'Ride-along test:\n  Found doing this work, same deploy unit as an open branch, no riskier,\n'
+      + '  switches nothing on, reverts alone, verified?\n  Commit it there as its own commit. If not, the user can let one creation through.' : '';
     const state = loadState(sessionId);
     if (agentId) {
       if (String(process.env.LASTMILE_SUBAGENT_CREATE || '').trim().toLowerCase() === 'allow') continue;
@@ -931,9 +941,10 @@ function decide(hookPayload, sessionId, creations) {
     }
     updateState(sessionId, (latest) => { latest.last_denied = where; });
     logDecision(sessionId, { decision: 'deny', repo: where, kind: creation.kind });
-    const firstChoice = items.length
-      ? `  1. Put this work on the open branch as its own commit:\n     git switch ${items[0].branch}`
-      : '  1. Fix the cause above, then try again.';
+    const heldAt = items.length && repo ? otherWorktreeHolding(repo, items[0].branch, DEADLINE_MILLISECONDS - (Date.now() - startedAt)) : '';
+    let firstChoice = '  1. Fix the cause above, then try again.';
+    if (heldAt) firstChoice = `  1. Put this work on the open branch as its own commit,\n     in the worktree that has it checked out:\n     ${heldAt}`;
+    else if (items.length) firstChoice = `  1. Put this work on the open branch as its own commit:\n     git switch ${items[0].branch}`;
     return preToolAnswer('deny', sections(heading, listing, rideAlong,
       `Choices:\n${firstChoice}\n  2. Create it anyway: the user says so, or types /lastmile:split`,
       'For Claude:\n'
