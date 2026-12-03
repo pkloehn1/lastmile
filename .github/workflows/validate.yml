@@ -14,6 +14,9 @@ name: validate
   pull_request:
     branches: [main]
   workflow_dispatch: {}
+  # Weekly, so a sibling that changed its block is noticed without a pull request here.
+  schedule:
+    - cron: "0 6 * * 1"
 
 permissions: {}
 
@@ -66,33 +69,57 @@ jobs:
 
       # Two blocks of SKILL.md are shared word for word with sibling plugins, so
       # each plugin works installed on its own with the same expectations. The
-      # text between each block's markers must equal the sibling's on its main
-      # branch. A sibling without the block yet is a notice, not a failure.
+      # text between each block's markers must equal the sibling's. A shared-block
+      # edit lands by giving the repositories' branches the same name: the
+      # sibling's file is read from the branch named like the one under test when
+      # it exists, else from main. A sibling without the block yet is a notice,
+      # not a failure; a malformed block (not exactly one start before one end)
+      # fails on either side.
       - name: Compare the shared blocks with the sibling plugins
         env:
-          RIDE_ALONG_URL: https://raw.githubusercontent.com/pkloehn1/blastradius/main/skills/blastradius/SKILL.md
-          WHEN_TO_ASK_URL: https://raw.githubusercontent.com/pkloehn1/karpathy-minimalism/main/skills/karpathy-guidelines/SKILL.md
+          RAW_BASE: https://raw.githubusercontent.com/pkloehn1
         run: |
           set -Eeuo pipefail
           here=skills/lastmile/SKILL.md
+          branch="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME:-main}}"
           tmp="$(mktemp -d)"
-          has_block() { awk -v s="${start}" -v e="${end}" 'index($0,s){a=1} index($0,e){b=1} END{exit !(a&&b)}' "$1"; }
+          # Exit 0: exactly one start marker before exactly one end marker. 1: neither marker. 2: anything else.
+          has_block() {
+            awk -v s="${start}" -v e="${end}" 'index($0,s){ns++;sl=NR} index($0,e){ne++;el=NR} END{exit (ns+ne==0) ? 1 : (ns==1&&ne==1&&sl<el) ? 0 : 2}' "$1"
+          }
           block() { awk -v s="${start}" -v e="${end}" 'index($0,e){f=0} f; index($0,s){f=1}' "$1"; }
+          # Fetch the sibling's file from the branch named ${branch}; a 404 falls back to main; any other failure fails.
+          fetch() {
+            local repo="$1" path="$2" out="$3" ref code
+            for ref in "${branch}" main; do
+              url="${RAW_BASE}/${repo}/${ref}/${path}"
+              code="$(curl -sSL --retry 3 -o "${out}" -w '%{http_code}' "${url}")" || return 1
+              [ "${code}" = 200 ] && return 0
+              [ "${code}" = 404 ] || return 1
+            done
+            return 1
+          }
           compare() {
-            local name="$1" url="$2"
+            local name="$1" repo="$2" path="$3" state=0
             start="<!-- shared:${name}:start -->"
             end="<!-- shared:${name}:end -->"
-            if ! has_block "${here}"; then
-              echo "::error file=${here}::missing the shared:${name} markers"
+            has_block "${here}" || state=$?
+            if [ "${state}" -ne 0 ]; then
+              echo "::error file=${here}::missing or malformed shared:${name} markers (need one start before one end)"
               return 1
             fi
-            curl -fsSL --retry 3 "${url}" -o "${tmp}/${name}.md" || {
-              echo "::error::could not fetch ${url}"
+            fetch "${repo}" "${path}" "${tmp}/${name}.md" || {
+              echo "::error::could not fetch ${path} of ${repo} (last url: ${url})"
               return 1
             }
-            if ! has_block "${tmp}/${name}.md"; then
+            state=0
+            has_block "${tmp}/${name}.md" || state=$?
+            if [ "${state}" -eq 1 ]; then
               echo "::notice::${url} has no shared:${name} block yet; nothing to compare"
               return 0
+            elif [ "${state}" -ne 0 ]; then
+              echo "::error::${url} has malformed shared:${name} markers (need one start before one end)"
+              return 1
             fi
             block "${here}" > "${tmp}/${name}.here"
             block "${tmp}/${name}.md" > "${tmp}/${name}.other"
@@ -103,8 +130,8 @@ jobs:
             echo "OK: shared:${name} matches ${url}"
           }
           fail=0
-          compare ride-along "${RIDE_ALONG_URL}" || fail=1
-          compare when-to-ask "${WHEN_TO_ASK_URL}" || fail=1
+          compare ride-along blastradius skills/blastradius/SKILL.md || fail=1
+          compare when-to-ask karpathy-minimalism skills/karpathy-guidelines/SKILL.md || fail=1
           exit "${fail}"
 
   # Windows as well as Linux: drive-letter paths, the state file's rename
