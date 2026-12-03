@@ -64,6 +64,49 @@ jobs:
           [ "${fail}" -eq 0 ] && echo "OK: agents valid"
           exit "${fail}"
 
+      # Two blocks of SKILL.md are shared word for word with sibling plugins, so
+      # each plugin works installed on its own with the same expectations. The
+      # text between each block's markers must equal the sibling's on its main
+      # branch. A sibling without the block yet is a notice, not a failure.
+      - name: Compare the shared blocks with the sibling plugins
+        env:
+          RIDE_ALONG_URL: https://raw.githubusercontent.com/pkloehn1/blastradius/main/skills/blastradius/SKILL.md
+          WHEN_TO_ASK_URL: https://raw.githubusercontent.com/pkloehn1/karpathy-minimalism/main/skills/karpathy-guidelines/SKILL.md
+        run: |
+          set -Eeuo pipefail
+          here=skills/lastmile/SKILL.md
+          tmp="$(mktemp -d)"
+          has_block() { awk -v s="${start}" -v e="${end}" 'index($0,s){a=1} index($0,e){b=1} END{exit !(a&&b)}' "$1"; }
+          block() { awk -v s="${start}" -v e="${end}" 'index($0,e){f=0} f; index($0,s){f=1}' "$1"; }
+          compare() {
+            local name="$1" url="$2"
+            start="<!-- shared:${name}:start -->"
+            end="<!-- shared:${name}:end -->"
+            if ! has_block "${here}"; then
+              echo "::error file=${here}::missing the shared:${name} markers"
+              return 1
+            fi
+            curl -fsSL --retry 3 "${url}" -o "${tmp}/${name}.md" || {
+              echo "::error::could not fetch ${url}"
+              return 1
+            }
+            if ! has_block "${tmp}/${name}.md"; then
+              echo "::notice::${url} has no shared:${name} block yet; nothing to compare"
+              return 0
+            fi
+            block "${here}" > "${tmp}/${name}.here"
+            block "${tmp}/${name}.md" > "${tmp}/${name}.other"
+            if ! diff "${tmp}/${name}.here" "${tmp}/${name}.other"; then
+              echo "::error file=${here}::shared:${name} differs from ${url}"
+              return 1
+            fi
+            echo "OK: shared:${name} matches ${url}"
+          }
+          fail=0
+          compare ride-along "${RIDE_ALONG_URL}" || fail=1
+          compare when-to-ask "${WHEN_TO_ASK_URL}" || fail=1
+          exit "${fail}"
+
   # Windows as well as Linux: drive-letter paths, the state file's rename
   # retry, pwsh and Windows PowerShell with a backslashed plugin root, and
   # real git.exe only exist there, and the owner works on Windows.
