@@ -334,8 +334,8 @@ then, so a run alone blocks nothing.
 
 `session` (`SessionStart`: startup, resume, clear, compact) and `subagent`
 (`SubagentStart`) inject the `Core` section of `SKILL.md`. It holds the nine
-rungs, the no-branch rule, the report rule and the banned sentences. It is about
-3.5 KB, well under Claude Code's 10,000-character cap on hook output; anything
+rungs, the when-to-ask rule, the no-branch rule, the report rule and the banned
+sentences. It is about 3.9 KB, well under Claude Code's 10,000-character cap on hook output; anything
 past 9,000 characters is cut with a visible note.
 
 If your settings already load the skill at session start, remove that entry so
@@ -572,6 +572,12 @@ reverts alone goes on that branch as its own commit, not on a branch of its
 own. A list of findings is grouped before any of it becomes an issue or a
 branch.
 
+**A when-to-ask rule**: ask only when the answer changes what gets built or
+whether it gets built. What the task, a written rule or a reversible local step
+settles is decided, said in one line, and carried on. A list the agent wrote
+itself is a proposal, and its scope is confirmed once, grouped, before it works
+items beyond the request.
+
 **A stop rule** — the counterweight, so finishing never becomes licence to keep
 going. Before replacing, rewriting or deleting anything: *was this rewrite the
 task, or did it become the task while I worked?* It stops and asks when the
@@ -619,6 +625,25 @@ predict trouble, a >50%-churn filter selected sixteen legitimate
 operator-directed retirements and caught none of the real interventions, and
 everything actually stopped was stopped at proposal stage, before it was ever a
 diff. What the interventions shared was authority and verification, not size.
+
+## Text shared with other plugins
+
+Two blocks of `skills/lastmile/SKILL.md` are the same words in the plugins that
+carry them, so each plugin works installed on its own with the same
+expectations. Each sits between marker comments and is not reworded here:
+
+| Block | Markers | Shared with | Where |
+|---|---|---|---|
+| Ride-along conditions | `shared:ride-along` | [blastradius](https://github.com/pkloehn1/blastradius) | "The ride-along test" |
+| When to ask | `shared:when-to-ask` | [karpathy-minimalism](https://github.com/pkloehn1/karpathy-minimalism) | "When to ask" |
+
+The `validate` workflow checks this on every pull request. For each block it
+requires the markers in this repository's `SKILL.md`, fetches the sibling's
+`SKILL.md` from its `main` branch, and compares the text between the markers
+with `diff`. A difference fails the run. A sibling whose `main` has no such
+block yet gets a `::notice::` and the step passes, so the check starts to bite
+only once both sides have published the block. A change to a block therefore
+has to land in every repository that carries it.
 
 ## Turning it off
 
