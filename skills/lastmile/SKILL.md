@@ -46,6 +46,11 @@ issue or merge request, run in order. Stop at the first that fires and fix it.
    coupled to this work?** Apply the bundle test before branching, not only
    before filing. Work that documents, tests, enforces or configures what an open
    branch ships goes on that branch, as its own commits under its own issue.
+9. **Am I opening a branch for a small change found along the way?** Apply the
+   ride-along test. Found doing this work, same deploy unit, no riskier than
+   its host, reverts alone, verified: it rides on the open branch as its own
+   commit. A list of findings is grouped before any of it becomes an issue or a
+   branch.
 
 If nothing fires, you are done. Say so plainly, without hedging.
 
@@ -86,7 +91,9 @@ change ships, or whose absence leaves the merged trunk internally inconsistent
 
 **Split** only when one of these holds:
 
-1. Content-independent — trunk is coherent whichever merges first.
+1. Content-independent, and not a ride-along — trunk is coherent whichever
+   merges first, and the ride-along test below does not put it on an open
+   branch.
 2. Not finished or verifiable yet. A genuine follow-up, not a tidy one.
 3. A different revert or risk domain — its revert must not drag this change,
    or vice versa.
@@ -96,6 +103,52 @@ change ships, or whose absence leaves the merged trunk internally inconsistent
 line.** Never assert the split as settled. One sentence — "want the docs change
 here too, since it describes this PR's gate?" — costs nothing and surrenders
 nothing. Asserting it costs a round trip and reads as malicious compliance.
+
+## The ride-along test
+
+The bundle test is about coupling; this one is about cost. A small change
+found along the way, coupled to nothing, still costs a branch, an issue, a
+review, a pipeline, a rebase for every sibling that touches the same file, and
+a deploy.
+
+<!-- shared:ride-along:start -->
+A small change found while doing other work rides on an open branch, as its own typed commit, when all five hold:
+
+1. **Found doing this work.** It came out of reading the files, running the artifact or reviewing the branch, and was not asked for as a piece of work of its own.
+2. **Same deploy unit.** It ships by the same deploy, restart or release as the open branch: the same service, stack, role or package. A file the open branch already changes counts only within that unit.
+3. **No riskier than its host.** It cannot fail in a way the host cannot, and it switches nothing on for the first time: no control taking effect, no access removed, no default changing for users.
+4. **Reverts alone.** Reverting that one commit leaves trunk coherent and the host's change intact.
+5. **Finished and verified** with the host's checks.
+
+A change that fails any of the five is its own change, on its own branch.
+<!-- shared:ride-along:end -->
+
+It gets its own commit, typed for what it is. The commit body says why the
+change exists, and the pull request description lists it. No new issue, unless
+the repository requires one per commit; then file it, and the commit still
+rides.
+
+It also does not ride when the user asked for it separately, or when the riders
+would outweigh the host. Then say so and ask in one line.
+
+**Group before creating.** When a list of findings is about to become issues and
+branches, sort it by deploy unit and risk, propose the groups in one message,
+and only then create anything. A list you wrote is not a branch plan.
+
+A blanket instruction given before the list exists — "one branch for each" —
+gets one line back, once: the grouping and the number of branches it saves.
+Then do what the user says.
+
+## When to ask
+
+<!-- shared:when-to-ask:start -->
+Ask only when the answer changes what you build or whether you build it.
+Do not ask about what the task, a written rule or a reversible local step already settles: decide, say in one line what you decided, and continue.
+A list of work you wrote yourself is a proposal, not a mandate: before working items it adds beyond the request, confirm its scope with the user once, grouped, in one message.
+<!-- shared:when-to-ask:end -->
+
+The stop rule below says when to stop and ask about a rewrite; this section says
+when not to ask.
 
 ## The stop rule
 
@@ -214,6 +267,15 @@ pull request, run these in order and fix the first that fires:
 8. **Am I opening a branch, issue or pull request beside open work?** Put the
    work on the open branch. A hook denies the creation; a subagent reports
    what it would have created to its caller instead.
+9. **Am I opening a branch for a small change found along the way?** Found
+   doing this work, same deploy unit as an open branch, no riskier and switches
+   nothing on, reverts alone, verified: commit it there on its own. Group a
+   list of findings before creating anything from it.
+
+Ask only when the answer changes what you build or whether you build it. What
+the task, a written rule or a reversible local step settles, decide, say so in
+one line and continue. A list you wrote is a proposal: confirm its scope once,
+grouped, before working items beyond the request.
 
 When you finish, state what you verified (the commands you ran and what they
 printed) and what you did not, each with its reason (no tool, no access, needs
@@ -289,6 +351,23 @@ off are the first ones dropped when they are inconvenient.
   A measured history across three repositories showed the same shape seven
   times: coupled work split across merge requests left trunk inconsistent
   between merges, while no bundled merge request needed a revert.
+- **Gate 9** — in one session an agent wrote a list of improvements, turned the
+  list into issues one for one, and the issues into branches one for one:
+  sixteen branches and sixteen merge requests across three repositories. In one
+  repository eleven branches were open at once; eight of them edited the same
+  service definition, and four of those eight were one- or two-commit changes
+  of a few flags each. Every branch needed its own review, its own pipeline, a
+  rebase after each sibling merged, and its own deploy, each of which restarted
+  the same single-replica service. One branch could merge only after another,
+  because it removed what the other made unnecessary. The user had said "one
+  branch for each" before the list existed, and the grouping was never offered.
+  The gate never looked: the branches were cut from a detached checkout by a
+  repository's own helper script and stayed unpushed until the end of the
+  session, so they were neither the current branch nor on the forge, and the
+  command that created them was not one the hook parses. Issue granularity
+  became branch granularity because nothing grouped the list first, and the one
+  rule that could have pulled the small changes together classed each as
+  content-independent.
 
 The **stop rule** was derived rather than assumed. The starting hypothesis was
 "push back when a change rewrites more than 50% of something". Measured against
@@ -331,6 +410,9 @@ Do not use lastmile to justify:
   deferral list; leaving correct things alone is not a failure to finish.
 - Rewriting history, force-pushing, or touching protected configuration without
   being asked.
+- Adding a change the user did not ask for and the work did not uncover. The
+  ride-along test decides where an already-justified small change lands; it
+  never licenses one.
 
 Genuine follow-ups exist. Unfinished work, unverifiable work, and work in a
 different risk domain all deserve issues. The rule is against filing the
