@@ -1,7 +1,7 @@
 {
   "name": "lastmile",
   "description": "Behavioural harness that stops an agent deferring the last mile: filing issues instead of finishing adjacent work, claiming rules nothing enforces, and reporting work complete without running the artifact. A nine-rung gate runs before any claim of completion, plus a bundle test for adjacent work, a ride-along test for small changes found along the way, and an avoidance test for large work done to dodge small work. Node hooks deny a new branch, issue or pull request beside open work, block the end of a turn whose changes the repository's test and artifact commands have not run against, and put the gate's core in every session and subagent.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": {
     "name": "Pete Kloehn"
   },
