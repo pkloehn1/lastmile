@@ -4,6 +4,22 @@ All notable changes to this plugin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org).
 
+## [0.3.0](https://github.com/pkloehn1/lastmile/compare/v0.2.0...v0.3.0) (2026-12-05)
+
+
+### Features
+
+* **hooks:** count branches made this session as open work while unpushed ([c22a6ec](https://github.com/pkloehn1/lastmile/commit/c22a6ec8e9a32f4845a1b0e1c56f3f892be40296))
+
+
+### Bug Fixes
+
+* **hooks:** count only a session branch's own unpushed commits ([946c36c](https://github.com/pkloehn1/lastmile/commit/946c36c9f33545cadbdd3298a996553e398fa9ff))
+* **hooks:** count the current branch when the branch listing fails ([7ac99c5](https://github.com/pkloehn1/lastmile/commit/7ac99c52b32e6352ba0b3e80bd9de84687391789))
+* **hooks:** judge a creation in the repository its command runs in ([9f6e0ef](https://github.com/pkloehn1/lastmile/commit/9f6e0ef04dc3000026ed909540ce8877408bfda2))
+* **hooks:** name the worktree holding the branch, and state the full test ([170c8da](https://github.com/pkloehn1/lastmile/commit/170c8da97777907bac9977c2d6b385c624d7cf3a))
+* **hooks:** treat two spellings of one directory as one repository ([c8c9f7f](https://github.com/pkloehn1/lastmile/commit/c8c9f7f27251cf9ee037c686957384f5a4035527))
+
 ## [0.2.0](https://github.com/pkloehn1/lastmile/compare/v0.1.0...v0.2.0) (2026-11-30)
 
 
