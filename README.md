@@ -223,6 +223,13 @@ The gate reads command structure, not text. Its tokenizer understands:
   `while`, `{`, `!`), and PowerShell script blocks `{ … }`;
 - `git -C`, `cd x &&`, wrappers such as `sudo` and `xargs`, and `bash -c` style payloads.
 
+A creation is judged in the repository its command runs in. `cd`, `pushd`,
+`Set-Location` and `git -C` move it, in order and relative to the session's
+directory, and Git Bash drive paths such as `/c/work/shop` count as
+`C:\work\shop`. A directory the gate cannot resolve, such as an unset variable
+or a command substitution, leaves the session's directory in place. A `gh`
+creation with `-R owner/name` reads that repository's pull requests.
+
 So a `grep`, `echo`, commit message or here-document that mentions
 `git switch -c` creates nothing, and passes.
 

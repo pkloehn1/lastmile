@@ -898,14 +898,22 @@ function gate(hookPayload) {
   }
 }
 
+// Git Bash spells C:\x as /c/x, which Node on Windows resolves to <drive>:\c\x; read that back as C:\x when only it exists.
+function gitBashDirectory(directory, toolName) {
+  const drivePath = /^[A-Za-z]:\\([A-Za-z])(?:\\(.*))?$/.exec(directory);
+  if (process.platform !== 'win32' || toolName !== 'Bash' || !drivePath || fileSystem.existsSync(directory)) return directory;
+  return `${drivePath[1].toUpperCase()}:\\${drivePath[2] || ''}`;
+}
+
 function decide(hookPayload, sessionId, creations) {
   const startedAt = Date.now();
   const agentId = hookPayload.agent_id;
   const checked = new Map();
   const cwd = String(hookPayload.cwd || '');
   for (const creation of creations) {
-    const resolvable = creation.directory && fileSystem.existsSync(creation.directory);
-    const repo = repoRoot(resolvable ? creation.directory : cwd);
+    const directory = creation.directory && gitBashDirectory(creation.directory, String(hookPayload.tool_name || ''));
+    const resolvable = directory && fileSystem.existsSync(directory);
+    const repo = repoRoot(resolvable ? directory : cwd);
     const named = creation.branchName && creation.branchName !== '?';
     if (named && repo && git(repo, ['rev-parse', '-q', '--verify', `refs/heads/${creation.branchName}`]).status === 0) continue;
     const checkKey = `${repo}|${creation.repoSlug}|${creation.kind === 'pull request'}`;

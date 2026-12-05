@@ -12,11 +12,13 @@ const childProcess = require('node:child_process');
 const PLUGIN_ROOT = pathTools.join(__dirname, '..');
 const scratch = fileSystem.mkdtempSync(pathTools.join(operatingSystem.tmpdir(), 'lastmile-test-'));
 // Fake forge CLIs: each answers from <script>.json and logs its arguments to <script>.calls.
-// The answer is an array (printed as JSON), {sleep: ms}, null (exit 1), or {error: text} (that text, exit 1).
+// The answer is an array (printed as JSON), {sleep: ms}, null (exit 1), or {error: text} (that text, exit 1),
+// or {byDirectory: {<repository folder name>: answer}} for an answer that depends on where it runs.
 const FAKE_FORGE = [
   "const fileSystem = require('fs');",
   "fileSystem.appendFileSync(__filename + '.calls', JSON.stringify(process.argv.slice(2)) + '\\n');",
-  "const answer = JSON.parse(fileSystem.readFileSync(__filename + '.json', 'utf8'));",
+  "let answer = JSON.parse(fileSystem.readFileSync(__filename + '.json', 'utf8'));",
+  "if (answer && answer.byDirectory) answer = answer.byDirectory[require('path').basename(process.cwd())] || [];",
   'if (answer && answer.sleep) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, answer.sleep); process.stdout.write("[]"); }',
   'else if (answer && answer.error) { process.stderr.write(answer.error); process.exit(1); }',
   'else if (answer && answer.text) process.stdout.write(answer.text);',
@@ -168,6 +170,33 @@ test('every recognised creation is denied beside open work', () => {
     ['Bash', `(cd "${busy}" && git branch y)`, quiet],
   ];
   for (const [toolName, commandText, cwd] of creations) assert.equal(gateOn(commandText, cwd, toolName), 'deny', `${toolName}: ${commandText}`);
+});
+
+test('a creation is judged in the repository its command runs in, not the session’s', () => {
+  const repoA = makeRepo('repo-a');
+  const repoB = makeRepo('repo-b');
+  setGh({ byDirectory: { 'repo-a': OPEN_PULL_REQUEST } });
+  // Git Bash spells C:\x as /c/x; on other systems the path is already POSIX.
+  const bashPath = (directory) => (process.platform === 'win32'
+    ? directory.replace(/^([A-Za-z]):/, (whole, drive) => `/${drive.toLowerCase()}`).replace(/\\/g, '/') : directory);
+  const intoB = [
+    ['Bash', `cd "${repoB}" && git worktree add -b chore/new-branch .claude/worktrees/x origin/main`],
+    ['Bash', `cd "${bashPath(repoB)}" && git worktree add -b chore/new-branch .claude/worktrees/x origin/main`],
+    ['Bash', `pushd "${bashPath(repoB)}"; git switch -c x`], ['Bash', 'cd .. && cd repo-b && git switch -c x'],
+    ['Bash', `git -C "${repoB}" switch -c x`], ['Bash', `git -C "${bashPath(repoB)}" switch -c x`],
+    ['PowerShell', `Set-Location '${repoB}'; git switch -c x`], ['PowerShell', `cd '${repoB}'; git switch -c x`],
+  ];
+  for (const [toolName, commandText] of intoB) assert.equal(gateOn(commandText, repoA, toolName), 'silent', `${toolName}: ${commandText}`);
+  for (const commandText of [`cd "${repoA}" && git switch -c x`, `cd "${bashPath(repoA)}" && git switch -c x`, `git -C "${bashPath(repoA)}" branch y`]) {
+    const reason = lastmile.gate({ session_id: 'gate', tool_name: 'Bash', tool_input: { command: commandText }, cwd: repoB, permission_mode: 'default' })
+      ?.hookSpecificOutput?.permissionDecisionReason || '';
+    assert.ok(reason.includes(`Repository: ${repoA}`), `${commandText} is refused, naming repo-a:\n${reason}`);
+  }
+  // A directory that cannot be resolved (a variable, a substitution) falls back to the session's.
+  for (const commandText of ['cd "$LASTMILE_UNSET_DIRECTORY" && git switch -c x', 'cd "$(git rev-parse --show-toplevel)/sub" && git switch -c x']) {
+    assert.equal(gateOn(commandText, repoA), 'deny', `${commandText} from repo-a`);
+    assert.equal(gateOn(commandText, repoB), 'silent', `${commandText} from repo-b`);
+  }
 });
 
 test('ways round the gate that the README lists stay silent', () => {
