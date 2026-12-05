@@ -144,11 +144,21 @@ function git(repo, gitArguments, timeoutMilliseconds) {
   return runCommand('git', ['-C', repo, ...gitArguments], { timeoutMilliseconds });
 }
 
+// One spelling per directory, as git prints it: a Windows 8.3 short name becomes the long name and a symbolic link its
+// target, so paths from the payload and from git compare and key alike. A path that does not exist is kept as given.
+function canonicalPath(directory) {
+  try {
+    return fileSystem.realpathSync.native(directory);
+  } catch (error) {
+    return directory;
+  }
+}
+
 // The nearest ancestor holding .git, found without running git.
 function repoRoot(directory) {
   let candidate = pathTools.resolve(directory || '.');
   for (;;) {
-    if (fileSystem.existsSync(pathTools.join(candidate, '.git'))) return candidate;
+    if (fileSystem.existsSync(pathTools.join(candidate, '.git'))) return canonicalPath(candidate);
     const parent = pathTools.dirname(candidate);
     if (parent === candidate) return '';
     candidate = parent;
@@ -159,7 +169,7 @@ function repoRoot(directory) {
 // and git before 2.31 echoes --path-format back as a line of output, so the answer is resolved here instead.
 function commonDirFrom(repo, output) {
   const text = String(output).trim();
-  return !text || text.includes('\n') || text.startsWith('-') ? '' : pathTools.resolve(repo, text);
+  return !text || text.includes('\n') || text.startsWith('-') ? '' : canonicalPath(pathTools.resolve(repo, text));
 }
 
 // Linked worktrees share refs, so branch state is keyed by the common git directory; '' outside a repository.
@@ -814,7 +824,7 @@ const USER_COMMAND = { off: '/lastmile:off (or type: lastmile off)', split: '/la
   'init-confirm': '/lastmile:init-confirm (or type: lastmile init confirm)' };
 
 function samePath(first, second) {
-  const normal = (text) => pathTools.resolve(text).replace(/\\/g, '/');
+  const normal = (text) => canonicalPath(pathTools.resolve(text)).replace(/\\/g, '/');
   return process.platform === 'win32' ? normal(first).toLowerCase() === normal(second).toLowerCase() : normal(first) === normal(second);
 }
 
