@@ -644,10 +644,10 @@ test('both override paths, the subagent rule and its switch', () => {
   // Its own session: in 'over' the one-minute resend rule would refuse this approval, and the test would pass for that reason alone.
   const expiring = (promptText) => (lastmile.prompt({ session_id: 'expire', prompt: promptText, cwd: busy }) || {}).reason;
   assert.equal(gateOn('git switch -c x', busy, 'Bash', { session_id: 'expire' }), 'deny');
-  assert.match(expiring('lastmile split ok'), /: Approved: .* once\. Unused, the approval expires within your next two messages\./);
-  assert.match(expiring('lastmile status'), /Approved by you at .* It expires after your next message\./, 'shown while it waits');
+  assert.match(expiring('lastmile split ok'), /: Approved: .* once\. Unused, the approval expires within your next two messages to Claude\./);
+  assert.match(expiring('lastmile status'), /Approved by you at .* It expires after your next message to Claude\./, 'shown while it waits');
   expiring('carry on');
-  assert.match(expiring('lastmile status'), /It expires when you send your next message\./, 'status says when it is in its last turn');
+  assert.match(expiring('lastmile status'), /It expires when you send your next message to Claude\./, 'status says when it is in its last turn');
   expiring('and on');
   assert.equal(gateOn('git switch -c x', busy, 'Bash', { session_id: 'expire' }), 'deny', 'split ok expires after the next turn');
   assert.doesNotMatch(expiring('lastmile status'), /Approved by you/, 'an expired approval is not shown as waiting');
@@ -1003,6 +1003,9 @@ test('slash commands: /lastmile:<action> typed by the user is carried out by the
   assert.equal(gateOn('git switch -c slash-split', busy, 'Bash', { session_id: 'slash' }), 'deny');
   assert.match(contextOf(lastmile.expand(expandPayload('split', 'slash'))), /Approved: .* once\./);
   assert.equal(gateOn('git switch -c slash-split', busy, 'Bash', { session_id: 'slash' }), 'silent', 'the one creation passes');
+  lastmile.expand(expandPayload('split', 'slash-late'));
+  for (const text of ['carry on', 'and on']) lastmile.prompt({ session_id: 'slash-late', prompt: text, cwd: busy });
+  assert.equal(gateOn('git switch -c slash-late', busy, 'Bash', { session_id: 'slash-late' }), 'deny', 'an approval from the slash command expires by the same rule');
   for (const other of ['ponytail:ponytail', 'lastmile:lastmile', 'lastmile:reset', 'lastmile:offx']) {
     assert.equal(lastmile.expand({ ...expandPayload('off', 'slash'), command_name: other }), null, other);
   }

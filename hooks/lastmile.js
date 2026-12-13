@@ -1185,7 +1185,7 @@ function statusReport(sessionId) {
   if (approval) {
     const lastTurn = (state.turn || 0) > (approval.turn || 0);
     lines.push(`Approved by you at ${approval.clock}: the next new branch, issue or pull request in ${approval.repo}. `
-      + `It expires ${lastTurn ? 'when you send' : 'after'} your next message.`);
+      + `It expires ${lastTurn ? 'when you send' : 'after'} your next message to Claude.`);
   }
   lines.push(`Decision log: ${pathTools.join(stateDir(), 'sessions')}`);
   return lines.join('\n');
@@ -1261,7 +1261,7 @@ function switchCommand(action, sessionId) {
   const grant = { repo: state.last_denied || '*', turn: state.turn || 0, clock: clockTime(), epoch: Date.now() };
   updateState(sessionId, (latest) => { latest.split_ok = grant; latest.split_granted = grant; });
   const where = grant.repo === '*' ? 'any repository' : grant.repo;
-  return `Approved: the next new branch, issue or pull request in ${where} will be let through, once. Unused, the approval expires within your next two messages.`;
+  return `Approved: the next new branch, issue or pull request in ${where} will be let through, once. Unused, the approval expires within your next two messages to Claude.`;
 }
 
 // The six actions every route reaches (slash command, the model's control form, typed phrase), plus typed reset.
