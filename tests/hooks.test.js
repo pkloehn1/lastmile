@@ -641,10 +641,17 @@ test('both override paths, the subagent rule and its switch', () => {
   lastmile.prompt({ session_id: 'over', prompt: 'lastmile split ok', cwd: busy });
   assert.equal(gateOn('git switch -c x', busy, 'Bash', { session_id: 'over' }), 'silent', 'split ok unlocks the next creation');
   assert.equal(gateOn('git switch -c x', busy, 'Bash', { session_id: 'over' }), 'deny', 'split ok is used up');
-  lastmile.prompt({ session_id: 'over', prompt: 'lastmile split ok', cwd: busy });
-  lastmile.prompt({ session_id: 'over', prompt: 'carry on', cwd: busy });
-  lastmile.prompt({ session_id: 'over', prompt: 'and on', cwd: busy });
-  assert.equal(gateOn('git switch -c x', busy, 'Bash', { session_id: 'over' }), 'deny', 'split ok expires after the next turn');
+  // Its own session: in 'over' the one-minute resend rule would refuse this approval, and the test would pass for that reason alone.
+  const expiring = (promptText) => (lastmile.prompt({ session_id: 'expire', prompt: promptText, cwd: busy }) || {}).reason;
+  assert.equal(gateOn('git switch -c x', busy, 'Bash', { session_id: 'expire' }), 'deny');
+  assert.match(expiring('lastmile split ok'), /: Approved: .* once\. The approval expires after your next message\./);
+  assert.match(expiring('lastmile status'), /Approved by you at .* It expires after your next message\./, 'shown while it waits');
+  expiring('carry on');
+  expiring('and on');
+  assert.equal(gateOn('git switch -c x', busy, 'Bash', { session_id: 'expire' }), 'deny', 'split ok expires after the next turn');
+  assert.doesNotMatch(expiring('lastmile status'), /Approved by you/, 'an expired approval is not shown as waiting');
+  assert.match(expiring('lastmile split ok'), /: Approved: /, 'an expired approval does not block a new one');
+  assert.equal(gateOn('git switch -c x', busy, 'Bash', { session_id: 'expire' }), 'silent', 'the new approval unlocks the next creation');
   assert.equal(gateOn('LASTMILE_SPLIT=1 git switch -c x', busy, 'Bash', { agent_id: 'worker' }), 'deny', 'subagents have no override');
   process.env.LASTMILE_SUBAGENT_CREATE = 'allow';
   assert.equal(gateOn('git worktree add ../w4 -b worker-1', busy, 'Bash', { agent_id: 'worker' }), 'silent', 'the user-set switch for worktree workers');
@@ -944,7 +951,7 @@ test('each typed-command answer echoes the command and the time, leads with the 
   setGh(OPEN_PULL_REQUEST);
   gateOn('git switch -c first', busy, 'Bash', { session_id: 'echo' });
   assert.match(answer('lastmile split ok'), /: Approved: the next new branch, issue or pull request in .* will be let through, once\./);
-  assert.match(answer('lastmile split ok'), /: Already approved at \d\d:\d\d:\d\d\. Nothing changed/, 'a resend while unused grants nothing more');
+  assert.match(answer('lastmile split ok'), /: Already approved at \d\d:\d\d:\d\d, and not used yet\. Nothing changed/, 'a resend while unused grants nothing more');
   assert.equal(gateOn('git switch -c first', busy, 'Bash', { session_id: 'echo' }), 'silent', 'the one approval is used');
   assert.match(answer('lastmile split ok'), /Already approved at \d\d:\d\d:\d\d and used\. Nothing changed/, 'a resend after use within a minute grants nothing');
   assert.equal(gateOn('git switch -c second', busy, 'Bash', { session_id: 'echo' }), 'deny', 'so a second creation is still denied');

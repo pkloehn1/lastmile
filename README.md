@@ -422,13 +422,14 @@ The documentation does not say the input box is cleared after such an answer,
 and in practice the text stays there, so Enter sends it again. A repeat is
 harmless:
 - a second `lastmile off` says it was already off, and since when;
-- a second `lastmile split ok` within a minute grants no second creation;
+- a second `lastmile split ok` while the first waits, or within a minute of its
+  use, grants no second creation;
 - a second `lastmile init confirm` says the file was already written.
 
 | Phrase | Does |
 |---|---|
-| `lastmile status` | Shows each repository's verify state and what has not run since the last change, a pending split approval, and where the decision log is |
-| `lastmile split ok` | Approves one new branch, issue or pull request in the repository last refused, within the next turn; a repeat within a minute grants nothing more |
+| `lastmile status` | Shows each repository's verify state and what has not run since the last change, a split approval that has not expired, and where the decision log is |
+| `lastmile split ok` | Approves one new branch, issue or pull request in the repository last refused, within the next turn. An approval not used by then expires, and a new `lastmile split ok` grants a new one. A repeat while one waits, or within a minute of its use, grants nothing more |
 | `lastmile init` | Shows the `.lastmile.json` it would write, and where (above) |
 | `lastmile init confirm` | Writes the file that `lastmile init` showed |
 | `lastmile off` | Switches every lastmile hook off for this session (the prompt and expand hooks still read your commands, and the gate still answers `control on`) |
