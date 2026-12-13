@@ -644,14 +644,19 @@ test('both override paths, the subagent rule and its switch', () => {
   // Its own session: in 'over' the one-minute resend rule would refuse this approval, and the test would pass for that reason alone.
   const expiring = (promptText) => (lastmile.prompt({ session_id: 'expire', prompt: promptText, cwd: busy }) || {}).reason;
   assert.equal(gateOn('git switch -c x', busy, 'Bash', { session_id: 'expire' }), 'deny');
-  assert.match(expiring('lastmile split ok'), /: Approved: .* once\. The approval expires after your next message\./);
+  assert.match(expiring('lastmile split ok'), /: Approved: .* once\. Unused, the approval expires within your next two messages\./);
   assert.match(expiring('lastmile status'), /Approved by you at .* It expires after your next message\./, 'shown while it waits');
   expiring('carry on');
+  assert.match(expiring('lastmile status'), /It expires when you send your next message\./, 'status says when it is in its last turn');
   expiring('and on');
   assert.equal(gateOn('git switch -c x', busy, 'Bash', { session_id: 'expire' }), 'deny', 'split ok expires after the next turn');
   assert.doesNotMatch(expiring('lastmile status'), /Approved by you/, 'an expired approval is not shown as waiting');
   assert.match(expiring('lastmile split ok'), /: Approved: /, 'an expired approval does not block a new one');
   assert.equal(gateOn('git switch -c x', busy, 'Bash', { session_id: 'expire' }), 'silent', 'the new approval unlocks the next creation');
+  expiring('lastmile reset');
+  expiring('lastmile split ok');
+  expiring('carry on');
+  assert.equal(gateOn('git switch -c x', busy, 'Bash', { session_id: 'expire' }), 'silent', 'an approval is still good one message later');
   assert.equal(gateOn('LASTMILE_SPLIT=1 git switch -c x', busy, 'Bash', { agent_id: 'worker' }), 'deny', 'subagents have no override');
   process.env.LASTMILE_SUBAGENT_CREATE = 'allow';
   assert.equal(gateOn('git worktree add ../w4 -b worker-1', busy, 'Bash', { agent_id: 'worker' }), 'silent', 'the user-set switch for worktree workers');

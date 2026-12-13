@@ -1182,7 +1182,11 @@ function statusReport(sessionId) {
     lines.push(`${repo}: ${stale.length ? `not run since the last change: ${stale.join(', ')}` : 'every .lastmile.json command has passed since the last change'}`);
   }
   const approval = liveSplit(state);
-  if (approval) lines.push(`Approved by you at ${approval.clock}: the next new branch, issue or pull request in ${approval.repo}. It expires after your next message.`);
+  if (approval) {
+    const lastTurn = (state.turn || 0) > (approval.turn || 0);
+    lines.push(`Approved by you at ${approval.clock}: the next new branch, issue or pull request in ${approval.repo}. `
+      + `It expires ${lastTurn ? 'when you send' : 'after'} your next message.`);
+  }
   lines.push(`Decision log: ${pathTools.join(stateDir(), 'sessions')}`);
   return lines.join('\n');
 }
@@ -1247,17 +1251,17 @@ function switchCommand(action, sessionId) {
     updateState(sessionId, (latest) => { for (const key of Object.keys(latest)) delete latest[key]; });
     return `lastmile is ON${state.off ? ' again' : ''}. This session's lastmile state is cleared.`;
   }
-  const recent = state.split_granted && Date.now() - state.split_granted.epoch < SPLIT_REPEAT_MILLISECONDS;
   const waiting = liveSplit(state);
   if (waiting) return `Already approved at ${waiting.clock}, and not used yet. Nothing changed: it still lets one creation through.`;
-  if (recent && !state.split_ok) {
+  const recentlyUsed = !state.split_ok && state.split_granted && Date.now() - state.split_granted.epoch < SPLIT_REPEAT_MILLISECONDS;
+  if (recentlyUsed) {
     return `Already approved at ${state.split_granted.clock} and used. Nothing changed: a repeat within a minute does not `
       + 'allow a second creation.';
   }
   const grant = { repo: state.last_denied || '*', turn: state.turn || 0, clock: clockTime(), epoch: Date.now() };
   updateState(sessionId, (latest) => { latest.split_ok = grant; latest.split_granted = grant; });
   const where = grant.repo === '*' ? 'any repository' : grant.repo;
-  return `Approved: the next new branch, issue or pull request in ${where} will be let through, once. The approval expires after your next message.`;
+  return `Approved: the next new branch, issue or pull request in ${where} will be let through, once. Unused, the approval expires within your next two messages.`;
 }
 
 // The six actions every route reaches (slash command, the model's control form, typed phrase), plus typed reset.
