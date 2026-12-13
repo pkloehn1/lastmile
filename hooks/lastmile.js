@@ -946,8 +946,8 @@ function decide(hookPayload, sessionId, creations) {
         + '  Subagents cannot create a branch, issue or pull request here, and have no override.\n'
         + '  Stop, and report to your caller what you would have created and why.'));
     }
-    const approval = state.split_ok || {};
-    if ((approval.repo === '*' || approval.repo === where) && (state.turn || 0) <= (approval.turn || 0) + 1) {
+    const approval = liveSplit(state) || {};
+    if (approval.repo === '*' || approval.repo === where) {
       updateState(sessionId, (latest) => { delete latest.split_ok; });
       logDecision(sessionId, { decision: 'allow-split-ok', repo: where, kind: creation.kind });
       continue;
@@ -1181,7 +1181,12 @@ function statusReport(sessionId) {
     const stale = commands.filter((command) => (entry.runs || {})[command] !== currentPrint);
     lines.push(`${repo}: ${stale.length ? `not run since the last change: ${stale.join(', ')}` : 'every .lastmile.json command has passed since the last change'}`);
   }
-  if (state.split_ok) lines.push(`Approved by you at ${state.split_ok.clock}: the next new branch, issue or pull request in ${state.split_ok.repo}.`);
+  const approval = liveSplit(state);
+  if (approval) {
+    const lastTurn = (state.turn || 0) > (approval.turn || 0);
+    lines.push(`Approved by you at ${approval.clock}: the next new branch, issue or pull request in ${approval.repo}. `
+      + `It expires ${lastTurn ? 'when you send' : 'after'} your next message to Claude.`);
+  }
   lines.push(`Decision log: ${pathTools.join(stateDir(), 'sessions')}`);
   return lines.join('\n');
 }
@@ -1221,6 +1226,12 @@ function confirmInit(hookPayload, sessionId) {
     + 'and commit the file with your next change.';
 }
 
+// A split approval covers the turn it was given in and the one after. Past that it is expired, wherever it is read.
+function liveSplit(state) {
+  const approval = state.split_ok;
+  return approval && (state.turn || 0) <= (approval.turn || 0) + 1 ? approval : null;
+}
+
 const SPLIT_REPEAT_MILLISECONDS = 60000; // a second `lastmile split ok` this soon is a resend, not a second approval
 
 // off, on, reset and split; a repeat changes nothing and says since when.
@@ -1240,16 +1251,17 @@ function switchCommand(action, sessionId) {
     updateState(sessionId, (latest) => { for (const key of Object.keys(latest)) delete latest[key]; });
     return `lastmile is ON${state.off ? ' again' : ''}. This session's lastmile state is cleared.`;
   }
-  const recent = state.split_granted && Date.now() - state.split_granted.epoch < SPLIT_REPEAT_MILLISECONDS;
-  if (state.split_ok || recent) {
-    const grant = state.split_ok || state.split_granted;
-    return `Already approved at ${grant.clock}${state.split_ok ? '' : ' and used'}. Nothing changed: a repeat within a minute does not `
+  const waiting = liveSplit(state);
+  if (waiting) return `Already approved at ${waiting.clock}, and not used yet. Nothing changed: it still lets one creation through.`;
+  const recentlyUsed = !state.split_ok && state.split_granted && Date.now() - state.split_granted.epoch < SPLIT_REPEAT_MILLISECONDS;
+  if (recentlyUsed) {
+    return `Already approved at ${state.split_granted.clock} and used. Nothing changed: a repeat within a minute does not `
       + 'allow a second creation.';
   }
   const grant = { repo: state.last_denied || '*', turn: state.turn || 0, clock: clockTime(), epoch: Date.now() };
   updateState(sessionId, (latest) => { latest.split_ok = grant; latest.split_granted = grant; });
   const where = grant.repo === '*' ? 'any repository' : grant.repo;
-  return `Approved: the next new branch, issue or pull request in ${where} will be let through, once.`;
+  return `Approved: the next new branch, issue or pull request in ${where} will be let through, once. Unused, the approval expires within your next two messages to Claude.`;
 }
 
 // The six actions every route reaches (slash command, the model's control form, typed phrase), plus typed reset.
