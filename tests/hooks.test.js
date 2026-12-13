@@ -1003,7 +1003,7 @@ test('slash commands: /lastmile:<action> typed by the user is carried out by the
   assert.equal(gateOn('git switch -c slash-split', busy, 'Bash', { session_id: 'slash' }), 'deny');
   assert.match(contextOf(lastmile.expand(expandPayload('split', 'slash'))), /Approved: .* once\./);
   assert.equal(gateOn('git switch -c slash-split', busy, 'Bash', { session_id: 'slash' }), 'silent', 'the one creation passes');
-  lastmile.expand(expandPayload('split', 'slash-late'));
+  assert.match(contextOf(lastmile.expand(expandPayload('split', 'slash-late'))), /Approved: /);
   for (const text of ['carry on', 'and on']) lastmile.prompt({ session_id: 'slash-late', prompt: text, cwd: busy });
   assert.equal(gateOn('git switch -c slash-late', busy, 'Bash', { session_id: 'slash-late' }), 'deny', 'an approval from the slash command expires by the same rule');
   for (const other of ['ponytail:ponytail', 'lastmile:lastmile', 'lastmile:reset', 'lastmile:offx']) {
