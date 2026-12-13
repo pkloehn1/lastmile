@@ -4,6 +4,16 @@ All notable changes to this plugin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org).
 
+## [0.3.1](https://github.com/pkloehn1/lastmile/compare/v0.3.0...v0.3.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **hooks:** let a new split approval replace an expired one ([a8713a3](https://github.com/pkloehn1/lastmile/commit/a8713a3166a12f8d03602f7f5e0c1af18d6fb060))
+* **hooks:** let a new split approval replace an expired one ([0111e6b](https://github.com/pkloehn1/lastmile/commit/0111e6bd9d64a40c57f4bc15802a1865101517d1))
+* **hooks:** say which messages and which minute a split approval counts ([5ffbdba](https://github.com/pkloehn1/lastmile/commit/5ffbdba96f33bdd1031d44494e2cdb01e5e1f4a8))
+* **hooks:** state a split approval's expiry as the turn count has it ([ef1ff51](https://github.com/pkloehn1/lastmile/commit/ef1ff511029e04da1b2258fe30c45dd7feb76d68))
+
 ## [0.3.0](https://github.com/pkloehn1/lastmile/compare/v0.2.0...v0.3.0) (2026-12-05)
 
 
