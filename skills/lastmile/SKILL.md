@@ -264,9 +264,10 @@ pull request, run these in order and fix the first that fires:
 6. **Am I asserting something I have not opened?** Read the file, run the
    command, then say what it does.
 7. **Am I doing large work to avoid small work?** Price the concession first.
-8. **Am I opening a branch, issue or pull request beside open work?** Put the
-   work on the open branch. A hook denies the creation; a subagent reports
-   what it would have created to its caller instead.
+8. **Am I opening a branch or pull request beside open work?** Put the work
+   on the open branch. A hook denies the creation, judged in the repository it
+   targets; a subagent reports what it would have created to its caller
+   instead. No hook denies an issue: rungs 3 to 5 decide whether to file one.
 9. **Am I opening a branch for a small change found along the way?** Found
    doing this work, same deploy unit as an open branch, no riskier and switches
    nothing on, reverts alone, verified: commit it there on its own. Group a
@@ -295,7 +296,7 @@ as the whole command, alone, with nothing chained to it:
 `node "${CLAUDE_PLUGIN_ROOT}/hooks/lastmile.js" control <action>`
 
 - `status`, `init` (a preview; writes nothing) and `on` run at once.
-- `off`, `split` (one new branch, issue or pull request beside open work) and
+- `off`, `split` (one new branch or pull request beside open work) and
   `init-confirm` (writes the previewed `.lastmile.json`) wait for the user to
   confirm at Claude Code's prompt. Never send one of these unless the user
   asked for it. If you are not sure which action they mean, ask, naming the

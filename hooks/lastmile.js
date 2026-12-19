@@ -2,7 +2,7 @@
 // lastmile hooks: one script, one role per hook event. hooks.json starts it as
 //   node -e "require(<plugin root>/hooks/lastmile.js).main('<role>')"
 // Roles (hook ids, see hooks.metadata.json):
-//   gate      PreToolUse    no new branch, issue or pull request beside open work
+//   gate      PreToolUse    no new branch or pull request beside open work in the repository it targets
 //   record    PostToolUse   stores each successful, unmasked run of a .lastmile.json command, and the local branches
 //                           of a repository the first time a shell call runs in it (the gate counts any branch since)
 //   stop      Stop          blocks a main-session turn once when the tree changed and those commands have not run since
@@ -290,7 +290,7 @@ const FORGE_TOOLS = new Set(['git', 'gh', 'glab']);
 const RESERVED_WORDS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', '{', '}', '!']);
 const PRECHECK_TOOL = /(?:^|[\s;&|(`'"$=])(?:[^\s;&|'"]*[\\/])?(?:git|gh|glab)(?:\.exe)?(?=[\s'"])/i;
 const PRECHECK_VERB = /\b(?:switch|checkout|branch|worktree|stash|create|develop|api)\b/;
-const MCP_CREATE = /^mcp__.+__(create_issue|issue_write|create_branch|create_pull_request\w*|create_merge_request)$/;
+const MCP_CREATE = /^mcp__.+__(create_branch|create_pull_request\w*|create_merge_request)$/;
 
 class ParseFailure extends Error {}
 
@@ -602,29 +602,40 @@ function creationsOf(stage) {
     return branchName ? [{ kind: 'branch', directory, repoSlug: '', branchName }] : [];
   }
   const repoFlag = words.findIndex((word) => word === '-R' || word === '--repo');
-  const repoSlug = repoFlag >= 0 && words[repoFlag + 1] ? words[repoFlag + 1] : '';
+  const repoJoined = words.map((word) => /^(?:-R|--repo)=(.+)$/.exec(word)).find(Boolean);
+  const repoSlug = repoJoined ? repoJoined[1] : repoFlag >= 0 && words[repoFlag + 1] ? words[repoFlag + 1] : '';
   const plainWords = words.slice(1).filter((word) => !word.startsWith('-')).map((word) => word.toLowerCase());
   const leading = plainWords.slice(0, 2).join(' ');
-  if (name === 'glab' && (leading === 'issue create' || leading === 'mr create')) {
-    return [{ kind: leading === 'issue create' ? 'issue' : 'pull request', directory: stage.directory, repoSlug: '', branchName: '?' }];
+  // An issue is never gated: it is the record work starts from, and the branch is where new work starts.
+  if (name === 'glab' && leading === 'mr create') {
+    return [{ kind: 'pull request', directory: stage.directory, repoSlug, forge: repoSlug ? 'gitlab' : '', branchName: '?' }];
   }
   if (name !== 'gh') return [];
-  const ghKinds = { 'issue create': 'issue', 'pr create': 'pull request', 'issue develop': 'branch' };
+  const ghKinds = { 'pr create': 'pull request', 'issue develop': 'branch' };
   if (ghKinds[leading]) return [{ kind: ghKinds[leading], directory: stage.directory, repoSlug, branchName: '?' }];
   if (plainWords[0] === 'api') {
     const joined = words.join(' ');
     const methodGiven = /(?:-X|--method)[\s=]*(\w+)/i.exec(joined);
     const posts = methodGiven ? methodGiven[1].toUpperCase() === 'POST' : /\s(?:-f|-F|--field|--raw-field|--input)[\s=]/.test(joined);
-    const endpoint = /repos\/[^/\s]+\/[^/\s?]+\/(issues|pulls|git\/refs)\/?(?:\s|$|\?)/.exec(joined);
+    const endpoint = /repos\/[^/\s]+\/[^/\s?]+\/(pulls|git\/refs)\/?(?:\s|$|\?)/.exec(joined);
     if (posts && endpoint) {
-      return [{ kind: { issues: 'issue', pulls: 'pull request' }[endpoint[1]] || 'branch', directory: stage.directory, repoSlug, branchName: '?' }];
+      return [{ kind: endpoint[1] === 'pulls' ? 'pull request' : 'branch', directory: stage.directory, repoSlug, branchName: '?' }];
     }
-    const mutation = /\bgraphql\b/.test(joined) && /\bcreate(Issue|PullRequest|Ref)\b/.exec(joined);
+    const mutation = /\bgraphql\b/.test(joined) && /\bcreate(PullRequest|Ref)\b/.exec(joined);
     if (mutation) {
-      return [{ kind: { Issue: 'issue', PullRequest: 'pull request' }[mutation[1]] || 'branch', directory: stage.directory, repoSlug, branchName: '?' }];
+      return [{ kind: mutation[1] === 'PullRequest' ? 'pull request' : 'branch', directory: stage.directory, repoSlug, branchName: '?' }];
     }
   }
   return [];
+}
+
+// A URL-encoded GitLab project path as a path; a stray % is kept as written.
+function decodedPath(text) {
+  try {
+    return decodeURIComponent(text);
+  } catch (error) {
+    return text;
+  }
 }
 
 // Every creation the call makes. Anything that cannot be parsed creates nothing the gate can see.
@@ -634,11 +645,12 @@ function recognise(hookPayload) {
   const cwd = String(hookPayload.cwd || process.cwd());
   const mcpMatch = MCP_CREATE.exec(toolName);
   if (mcpMatch) {
-    if (mcpMatch[1] === 'issue_write' && String(toolInput.method || 'create').toLowerCase() !== 'create') return [];
-    const repoSlug = toolInput.owner && toolInput.repo ? `${toolInput.owner}/${toolInput.repo}` : '';
-    const kind = { create_branch: 'branch', create_issue: 'issue', issue_write: 'issue' }[mcpMatch[1]] || 'pull request';
+    // GitLab's tools name the project by project_id (a URL-encoded path or a numeric ID), GitHub's by owner and repo.
+    const projectId = String(toolInput.project_id ?? '');
+    const repoSlug = projectId ? decodedPath(projectId) : toolInput.owner && toolInput.repo ? `${toolInput.owner}/${toolInput.repo}` : '';
+    const kind = mcpMatch[1] === 'create_branch' ? 'branch' : 'pull request';
     const sourceBranch = String(toolInput.source_branch || toolInput.head || '').split(':').pop(); // GitHub's head may be owner:branch
-    return [{ kind, directory: cwd, repoSlug, branchName: '?', sourceBranch, splitRequested: false }];
+    return [{ kind, directory: cwd, repoSlug, forge: projectId ? 'gitlab' : '', branchName: '?', sourceBranch, splitRequested: false }];
   }
   const commandText = toolName === 'Bash' || toolName === 'PowerShell' ? String(toolInput.command || '') : '';
   if (!PRECHECK_TOOL.test(commandText) || !PRECHECK_VERB.test(commandText)) return [];
@@ -723,15 +735,31 @@ function listGitHub(creation, repo, remaining) {
     ({ branch: pullRequest.headRefName, reference: `PR #${pullRequest.number}`, title: pullRequest.title }));
 }
 
-// Your open merge requests on GitLab, for the repository glab finds from the working directory:
+// Your open merge requests on GitLab, for the project the creation names (its path encoded, or its numeric ID), else
+// the one glab finds from the working directory:
 // `glab api -X GET projects/:fullpath/merge_requests -f state=opened -f scope=created_by_me -f per_page=100`.
-function listGitLab(repo, host, remaining) {
+// Either way glab takes the host from the working directory's repository, else its default (glab api --help).
+function listGitLab(creation, repo, host, remaining) {
   const { program, prefix } = forgeProgram('glab', 'LASTMILE_GLAB');
-  const glabArguments = [...prefix, 'api', '-X', 'GET', 'projects/:fullpath/merge_requests',
+  const project = creation.repoSlug ? encodeURIComponent(creation.repoSlug) : ':fullpath';
+  const glabArguments = [...prefix, 'api', '-X', 'GET', `projects/${project}/merge_requests`,
     '-f', 'state=opened', '-f', 'scope=created_by_me', '-f', 'per_page=100'];
   const listed = runCommand(program, glabArguments, { workingDir: repo, timeoutMilliseconds: Math.min(8000, remaining() - 1000) });
-  return forgeAnswer(listed, 'glab', `glab auth login --hostname ${host}`, 'merge requests', (mergeRequest) =>
+  return forgeAnswer(listed, 'glab', host ? `glab auth login --hostname ${host}` : 'glab auth login', 'merge requests', (mergeRequest) =>
     ({ branch: mergeRequest.source_branch, reference: `MR !${mergeRequest.iid}`, title: mergeRequest.title }));
+}
+
+// A remote URL, scp-style address or repository name as `host/path` (or the path alone), lower case, without `.git`.
+function repoLocation(text) {
+  const lower = String(text).toLowerCase();
+  const location = /^[a-z+]+:\/\//.test(lower) ? lower.replace(/^[a-z+]+:\/\/(?:[^@/]+@)?([^/:]+)(?::\d+)?/, '$1')
+    : lower.replace(/^(?:[^@/]+@)?([^:/]+):/, '$1/');
+  return location.replace(/(?:\.git)?\/*$/, '');
+}
+
+// Whether origin is the repository a creation names: `owner/name`, `group/subgroup/name`, `host/owner/name` or a URL.
+function originNames(originUrl, target) {
+  return `/${repoLocation(originUrl)}`.endsWith(`/${repoLocation(target)}`);
 }
 
 // Open pull or merge requests of yours (one forge call), plus the unpushed commits of the current branch and of
@@ -742,14 +770,18 @@ function openWork(creation, repo, startedAt, sessionId = '') {
   let unread = null;
   const currentBranch = repo ? git(repo, ['symbolic-ref', '-q', '--short', 'HEAD'], remaining()).output.trim() : '';
   const originUrl = repo ? git(repo, ['remote', 'get-url', 'origin'], remaining()).output.trim().toLowerCase() : '';
-  // One forge call per command. GitLab through glab when origin names a host other than github.com or its
-  // subdomains (a dotted host name); otherwise GitHub through gh. No call at all with no origin or a local-path
-  // origin. A read that fails denies: open work it cannot see is not taken to be none.
+  // One forge call per command. A creation that names its repository is read from the forge that named it: GitLab
+  // for a GitLab tool's project or `glab -R`, GitHub otherwise. Else GitLab through glab when origin names a host
+  // other than github.com or its subdomains (a dotted host name), and GitHub through gh otherwise. No call at all with
+  // no origin or a local-path origin. A read that fails denies: open work it cannot see is not taken to be none.
   const host = remoteHost(originUrl);
   const localOrigin = !originUrl || /^(?:file:|[a-z]:[\\/]|\/|\.{1,2}[\\/]|\\\\)/.test(originUrl);
-  const onGitHub = Boolean(creation.repoSlug) || !host.includes('.') || /(^|\.)github\.com$/.test(host);
+  const originOnGitHub = !host.includes('.') || /(^|\.)github\.com$/.test(host);
+  const onGitHub = creation.forge !== 'gitlab' && (Boolean(creation.repoSlug) || originOnGitHub);
   let listed = { requests: [] };
-  if (creation.repoSlug || !localOrigin) listed = onGitHub ? listGitHub(creation, repo, remaining) : listGitLab(repo, host, remaining);
+  if (creation.repoSlug || !localOrigin) {
+    listed = onGitHub ? listGitHub(creation, repo, remaining) : listGitLab(creation, repo, originOnGitHub ? '' : host, remaining);
+  }
   if (!listed.requests) unread = { label: listed.label, cause: listed.cause };
   // A pull request is its source branch's own: the one the tool input names, else the current branch.
   const source = creation.kind === 'pull request' ? creation.sourceBranch || '' : '';
@@ -758,7 +790,10 @@ function openWork(creation, repo, startedAt, sessionId = '') {
     if (ownRequest(request.branch)) continue;
     items.push({ branch: request.branch, line: `${request.branch} (${request.reference}: ${cutTitle(request.title)})` });
   }
-  const sameRepo = !creation.repoSlug || originUrl.includes(creation.repoSlug.toLowerCase().replace(/\.git$/, ''));
+  // Local evidence counts only for the working directory's own repository.
+  // shortcut: a numeric GitLab project ID is taken to be this repository, because telling it apart needs a second
+  // forge call; upgrade to a project lookup if numeric IDs from another project are denied for local commits.
+  const sameRepo = !creation.repoSlug || /^\d+$/.test(creation.repoSlug) || originNames(originUrl, creation.repoSlug);
   const defaultRef = repo ? git(repo, ['symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD'], remaining()).output.trim() : '';
   const refs = sameRepo && repo ? branchRefs(repo, remaining()) : [];
   const local = new Map((refs || []).map((ref) => [ref.name, ref]));
@@ -875,7 +910,7 @@ function controlAnswer(control, hookPayload, sessionId) {
   if (!loosening) return preToolAnswer('allow', `lastmile ${action}`);
   const question = {
     off: 'lastmile: switch lastmile OFF for this session?',
-    split: 'lastmile: let one new branch, issue or pull request through beside open work?\n'
+    split: 'lastmile: let one new branch or pull request through beside open work?\n'
       + `Repository: ${state.last_denied || 'any repository'}`,
     'init-confirm': `lastmile: write this file exactly as previewed?\nFile: ${state.pending_init?.path}`,
   }[action];
@@ -926,7 +961,7 @@ function decide(hookPayload, sessionId, creations) {
     const repo = repoRoot(resolvable ? directory : cwd);
     const named = creation.branchName && creation.branchName !== '?';
     if (named && repo && git(repo, ['rev-parse', '-q', '--verify', `refs/heads/${creation.branchName}`]).status === 0) continue;
-    const checkKey = `${repo}|${creation.repoSlug}|${creation.kind === 'pull request'}`;
+    const checkKey = `${repo}|${creation.forge || ''}|${creation.repoSlug}|${creation.kind === 'pull request'}`;
     if (!checked.has(checkKey)) checked.set(checkKey, openWork(creation, repo, startedAt, sessionId));
     const { items, unread } = checked.get(checkKey);
     if (!items.length && !unread) continue;
@@ -943,7 +978,7 @@ function decide(hookPayload, sessionId, creations) {
       if (String(process.env.LASTMILE_SUBAGENT_CREATE || '').trim().toLowerCase() === 'allow') continue;
       logDecision(sessionId, { decision: 'deny-subagent', repo: where, kind: creation.kind });
       return preToolAnswer('deny', sections(heading, listing, rideAlong, 'For the subagent:\n'
-        + '  Subagents cannot create a branch, issue or pull request here, and have no override.\n'
+        + '  Subagents cannot create a branch or pull request here, and have no override.\n'
         + '  Stop, and report to your caller what you would have created and why.'));
     }
     const approval = liveSplit(state) || {};
@@ -1184,7 +1219,7 @@ function statusReport(sessionId) {
   const approval = liveSplit(state);
   if (approval) {
     const lastTurn = (state.turn || 0) > (approval.turn || 0);
-    lines.push(`Approved by you at ${approval.clock}: the next new branch, issue or pull request in ${approval.repo}. `
+    lines.push(`Approved by you at ${approval.clock}: the next new branch or pull request in ${approval.repo}. `
       + `It expires ${lastTurn ? 'when you send' : 'after'} your next message to Claude.`);
   }
   lines.push(`Decision log: ${pathTools.join(stateDir(), 'sessions')}`);
@@ -1261,7 +1296,7 @@ function switchCommand(action, sessionId) {
   const grant = { repo: state.last_denied || '*', turn: state.turn || 0, clock: clockTime(), epoch: Date.now() };
   updateState(sessionId, (latest) => { latest.split_ok = grant; latest.split_granted = grant; });
   const where = grant.repo === '*' ? 'any repository' : grant.repo;
-  return `Approved: the next new branch, issue or pull request in ${where} will be let through, once. Unused, the approval expires within your next two messages to Claude.`;
+  return `Approved: the next new branch or pull request in ${where} will be let through, once. Unused, the approval expires within your next two messages to Claude.`;
 }
 
 // The six actions every route reaches (slash command, the model's control form, typed phrase), plus typed reset.

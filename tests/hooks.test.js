@@ -155,10 +155,12 @@ test('every recognised creation is denied beside open work', () => {
   const creations = [
     ['Bash', 'git switch -c fix/x', busy], ['Bash', 'git checkout -b x', busy], ['Bash', 'git branch topic', busy],
     ['Bash', 'git worktree add ../w2 -b y', busy], ['Bash', 'git worktree add ../newname', busy],
-    ['Bash', 'git stash branch stashed', busy], ['Bash', 'gh issue create -t x', busy], ['Bash', 'gh pr create --fill', busy],
-    ['Bash', 'gh issue develop 3', busy], ['Bash', 'gh api /repos/o/r/issues -f title=x', busy],
-    ['Bash', "gh api graphql -f query='mutation{createIssue(input:{}){issue{id}}}'", busy],
-    ['Bash', 'glab mr create --fill', busy], ['Bash', 'glab issue create -t x', busy],
+    ['Bash', 'git stash branch stashed', busy], ['Bash', 'gh pr create --fill', busy],
+    ['Bash', 'gh issue develop 3', busy], ['Bash', 'gh api /repos/o/r/pulls -f title=x', busy],
+    ['Bash', 'gh api -X POST repos/o/r/git/refs -f ref=refs/heads/x', busy],
+    ['Bash', "gh api graphql -f query='mutation{createPullRequest(input:{}){pullRequest{id}}}'", busy],
+    ['Bash', "gh api graphql -f query='mutation{createRef(input:{}){ref{id}}}'", busy],
+    ['Bash', 'glab mr create --fill', busy],
     ['Bash', 'echo $(git switch -c x)', busy], ['Bash', 'echo `git switch -c x`', busy],
     ['Bash', "bash -lc 'git switch -c x'", busy], ['Bash', "sh -ec 'git switch -c x'", busy],
     ['Bash', 'cd "$BUSY" && git switch -c x', quiet], ['Bash', 'git -C "$BUSY" switch -c x', quiet],
@@ -170,7 +172,7 @@ test('every recognised creation is denied beside open work', () => {
     ['Bash', '"C:/Program Files/Git/bin/git.exe" switch -c x', busy],
     ['PowerShell', '& "C:\\Program Files\\Git\\cmd\\git.exe" checkout -b x', busy],
     ['PowerShell', 'gh pr create --fill', busy], ['PowerShell', 'git worktree add ../w3 -b z', busy],
-    ['PowerShell', "gh issue create -t x --body @'\nIt's broken\n'@", busy],
+    ['PowerShell', "gh pr create -t x --body @'\nIt's broken\n'@", busy],
     ['PowerShell', `Set-Location '${busy}'; git switch -c x`, quiet], ['Bash', `git -C "${busy}" switch -c x`, quiet],
     ['Bash', `(cd "${busy}" && git branch y)`, quiet],
   ];
@@ -216,26 +218,107 @@ test('an unquoted backslash path is no path to bash either (the review probe tha
   assert.notEqual(childProcess.spawnSync('bash', ['-c', `git -C ${backslashed} status`]).status, 0);
 });
 
-test('MCP create tools are checked against the session cwd, GitHub and GitLab alike', () => {
+test('MCP create tools for a branch or pull request are checked; read tools are not', () => {
   setGh(OPEN_PULL_REQUEST);
-  for (const [toolName, toolInput] of [['mcp__gitlab-local__create_issue', { project_id: 'g/r', title: 'x' }],
+  for (const [toolName, toolInput] of [['mcp__github__create_branch', { owner: 'lastmile-test', repo: 'busy-repo', branch: 'x' }],
     ['mcp__github__create_pull_request', { owner: 'o', repo: 'r' }]]) {
     assert.equal(outcome(lastmile.gate({ session_id: 'mcp', tool_name: toolName, tool_input: toolInput, cwd: busy })), 'deny', toolName);
   }
   assert.equal(outcome(lastmile.gate({ session_id: 'mcp', tool_name: 'mcp__github__get_issue', tool_input: {}, cwd: busy })), 'silent');
 });
 
+test('an issue is never denied, by any route, beside any open work; gh issue develop makes a branch and is', () => {
+  setGh(OPEN_PULL_REQUEST);
+  setGlab([{ iid: 3, source_branch: 'feat/mr', title: 'Open MR' }]);
+  const unpushed = makeRepo('issues-pass');
+  addBranch(unpushed, 'work/unpushed', true);
+  for (const cwd of [busy, unpushed]) {
+    for (const commandText of ['gh issue create -t x', 'glab issue create -t x', 'gh api /repos/o/r/issues -f title=x',
+      "gh api graphql -f query='mutation{createIssue(input:{}){issue{id}}}'", 'LASTMILE_SPLIT=1 gh issue create -t x']) {
+      assert.equal(gateOn(commandText, cwd), 'silent', `${commandText} in ${pathTools.basename(cwd)}`);
+      assert.equal(gateOn(commandText, cwd, 'Bash', { agent_id: 'worker' }), 'silent', `subagent: ${commandText}`);
+    }
+    for (const [toolName, toolInput] of [['mcp__gitlab-local__create_issue', { project_id: 'homelab%2Fhomelab-plan', title: 'x' }],
+      ['mcp__github__create_issue', { owner: 'lastmile-test', repo: 'issues-pass', title: 'x' }],
+      ['mcp__github__issue_write', { method: 'create', owner: 'o', repo: 'r', title: 'x' }]]) {
+      assert.equal(outcome(lastmile.gate({ session_id: 'issues', tool_name: toolName, tool_input: toolInput, cwd, permission_mode: 'default' })), 'silent', toolName);
+    }
+    assert.equal(gateOn('gh issue develop 3', cwd), 'deny', 'gh issue develop creates a branch');
+  }
+  setGlab([]);
+});
+
+test('a GitLab creation is judged against the project it names, not the session’s repository', () => {
+  setGh([]);
+  const here = makeRepo('gitlab-here');
+  gitIn(here, 'remote', 'set-url', 'origin', 'git@gitlab.example.invalid:homelab/gitlab-here.git');
+  addBranch(here, 'work/local', true);
+  const mcp = (toolName, toolInput, sessionId = 'target') => lastmile.gate({ session_id: sessionId, tool_name: toolName, tool_input: toolInput,
+    cwd: here, permission_mode: 'default' });
+  const reasonOf = (response) => response.hookSpecificOutput.permissionDecisionReason;
+  const listing = (project) => [['api', '-X', 'GET', `projects/${project}/merge_requests`, '-f', 'state=opened', '-f', 'scope=created_by_me', '-f', 'per_page=100']];
+  takeCalls(fakeGlab);
+
+  // Another project: its open merge requests count, and this repository's unpushed commits do not.
+  setGlab([{ iid: 9, source_branch: 'feat/there', title: 'Open there' }]);
+  const there = mcp('mcp__gitlab-local__create_merge_request', { project_id: 'homelab%2Fhomelab-plan', source_branch: 'feat/x' });
+  assert.equal(outcome(there), 'deny');
+  assert.match(reasonOf(there), /^Not created: pull request\nRepository: homelab\/homelab-plan$/m);
+  assert.match(reasonOf(there), /feat\/there \(MR !9: Open there\)/);
+  assert.doesNotMatch(reasonOf(there), /work\/local/);
+  assert.deepEqual(takeCalls(fakeGlab), listing('homelab%2Fhomelab-plan'));
+  setGlab([]);
+  assert.equal(outcome(mcp('mcp__gitlab-local__create_branch', { project_id: 'homelab%2Fhomelab-plan', branch: 'x', ref: 'main' })), 'silent',
+    'nothing open there, and the unpushed commits here are not its work');
+  assert.deepEqual(takeCalls(fakeGlab), listing('homelab%2Fhomelab-plan'));
+  assert.equal(outcome(mcp('mcp__gitlab-local__create_branch', { project_id: 'homelab/sub/plan', branch: 'x' })), 'silent');
+  assert.deepEqual(takeCalls(fakeGlab), listing('homelab%2Fsub%2Fplan'), 'a plain subgroup path is encoded');
+
+  // Its own project, in either spelling: the unpushed commits here count.
+  for (const projectId of ['homelab%2Fgitlab-here', 'homelab/gitlab-here']) {
+    const own = mcp('mcp__gitlab-local__create_branch', { project_id: projectId, branch: 'x' });
+    assert.equal(outcome(own), 'deny', projectId);
+    assert.match(reasonOf(own), /^Repository: homelab\/gitlab-here$/m);
+    assert.match(reasonOf(own), /work\/local \(current branch, 1 unpushed commit\)/);
+  }
+  takeCalls(fakeGlab);
+  // A numeric ID cannot be matched to this repository without another call, so the unpushed commits here count.
+  assert.equal(outcome(mcp('mcp__gitlab-local__create_branch', { project_id: 4021, branch: 'x' })), 'deny');
+  assert.deepEqual(takeCalls(fakeGlab), listing('4021'));
+
+  // glab mr create -R names the target too.
+  for (const commandText of ['glab mr create -R other/project --fill', 'glab mr create --repo=other/project --fill']) {
+    assert.equal(gateOn(commandText, here), 'silent', commandText);
+    assert.deepEqual(takeCalls(fakeGlab), listing('other%2Fproject'), commandText);
+  }
+  setGlab([{ iid: 9, source_branch: 'feat/there', title: 'Open there' }]);
+  const named = lastmile.gate({ session_id: 'target', tool_name: 'Bash', tool_input: { command: 'glab mr create -R other/project --fill' }, cwd: here });
+  assert.match(reasonOf(named), /^Repository: other\/project$/m);
+
+  // A split approval holds for the repository it was given for, and nowhere else.
+  const homelabPlan = { project_id: 'homelab%2Fhomelab-plan', source_branch: 'feat/x' };
+  assert.equal(outcome(mcp('mcp__gitlab-local__create_merge_request', homelabPlan, 'target-split')), 'deny');
+  lastmile.prompt({ session_id: 'target-split', prompt: 'lastmile split ok', cwd: here });
+  assert.equal(gateOn('git switch -c y', here, 'Bash', { session_id: 'target-split' }), 'deny', 'not this repository');
+  assert.equal(outcome(mcp('mcp__gitlab-local__create_merge_request', homelabPlan, 'target-split')), 'silent', 'the project it was given for');
+  assert.equal(gateOn('git switch -c y', here, 'Bash', { session_id: 'target-split-back' }), 'deny');
+  lastmile.prompt({ session_id: 'target-split-back', prompt: 'lastmile split ok', cwd: here });
+  assert.equal(outcome(mcp('mcp__gitlab-local__create_merge_request', homelabPlan, 'target-split-back')), 'deny', 'not the other project');
+  assert.equal(gateOn('git switch -c y', here, 'Bash', { session_id: 'target-split-back' }), 'silent', 'the repository it was given for');
+  setGlab([]);
+});
+
 test('open work is your open pull requests plus the current branch’s unpushed commits, nothing older', () => {
   setGh([]);
-  assert.equal(gateOn('gh issue create -t x', quiet), 'silent', 'nothing open');
+  assert.equal(gateOn('git switch -c probe', quiet), 'silent', 'nothing open');
   for (let index = 0; index < 3; index += 1) addBranch(quiet, `old/stale-${index}`);
   addBranch(quiet, 'keep/281-after-data-version');
-  assert.equal(gateOn("gh issue create -t 'unrelated bug'", quiet), 'silent', 'stale and backup branches are not open work');
+  assert.equal(gateOn('git switch -c unrelated-bug', quiet), 'silent', 'stale and backup branches are not open work');
   gitIn(quiet, 'fetch', pathTools.join(scratch, 'quiet.git'), 'main:review-copy');
-  assert.equal(gateOn('gh issue create -t x', quiet), 'silent', 'a fetched copy locks nothing');
+  assert.equal(gateOn('git switch -c probe', quiet), 'silent', 'a fetched copy locks nothing');
   const ahead = makeRepo('ahead');
   addBranch(ahead, 'work/current', true);
-  const denial = lastmile.gate({ session_id: 'ahead', tool_name: 'Bash', tool_input: { command: 'gh issue create -t x' }, cwd: ahead });
+  const denial = lastmile.gate({ session_id: 'ahead', tool_name: 'Bash', tool_input: { command: 'git switch -c probe' }, cwd: ahead });
   assert.match(denial.hookSpecificOutput.permissionDecisionReason, /work\/current \(current branch, 1 unpushed commit\)/);
   assert.equal(gateOn('gh pr create --fill', ahead), 'silent', 'a pull request for the current branch is the point');
 });
@@ -245,16 +328,16 @@ test('unpushed commits count without origin/HEAD and without any remote (N4)', (
   const noHead = makeRepo('no-origin-head');
   gitIn(noHead, 'remote', 'set-head', 'origin', '--delete');
   addBranch(noHead, 'feat/unpushed', true);
-  assert.equal(gateOn('gh issue create -t x', noHead), 'deny');
+  assert.equal(gateOn('git switch -c probe', noHead), 'deny');
   const noRemote = pathTools.join(scratch, 'no-remote');
   childProcess.execFileSync('git', [...GIT_IDENTITY, 'init', noRemote], { stdio: 'ignore' });
   fileSystem.writeFileSync(pathTools.join(noRemote, 'README.md'), 'x\n');
   gitIn(noRemote, 'add', '-A');
   gitIn(noRemote, 'commit', '-m', 'initial');
   addBranch(noRemote, 'feat/local', true);
-  assert.equal(gateOn('gh issue create -t x', noRemote), 'deny');
+  assert.equal(gateOn('git switch -c probe', noRemote), 'deny');
   gitIn(noRemote, 'switch', 'main');
-  assert.equal(gateOn('gh issue create -t x', noRemote), 'silent', 'the default branch is not open work');
+  assert.equal(gateOn('git switch -c probe', noRemote), 'silent', 'the default branch is not open work');
 });
 
 test('the current branch’s unpushed commits still count when the branch listing fails', () => {
@@ -265,7 +348,7 @@ test('the current branch’s unpushed commits still count when the branch listin
   childProcess.spawnSync = (program, spawnArguments, ...rest) => (spawnArguments.includes('for-each-ref')
     ? { status: 1, stdout: '', stderr: 'stubbed failure' } : realSpawn(program, spawnArguments, ...rest));
   try {
-    const denial = lastmile.gate({ session_id: 'listing', tool_name: 'Bash', tool_input: { command: 'gh issue create -t x' }, cwd: failing });
+    const denial = lastmile.gate({ session_id: 'listing', tool_name: 'Bash', tool_input: { command: 'git switch -c probe' }, cwd: failing });
     assert.match(denial.hookSpecificOutput.permissionDecisionReason, /work\/listing \(current branch, 1 unpushed commit\)/);
   } finally {
     childProcess.spawnSync = realSpawn;
@@ -279,9 +362,9 @@ test('a pull or merge request for the current branch passes through glab and MCP
   const mcp = (toolName, toolInput) => outcome(lastmile.gate({ session_id: 'n5', tool_name: toolName, tool_input: toolInput, cwd: ahead }));
   assert.equal(gateOn('glab mr create --fill', ahead), 'silent');
   assert.equal(mcp('mcp__github__create_pull_request', { owner: 'o', repo: 'r', head: 'work/current' }), 'silent');
-  assert.equal(mcp('mcp__gitlab-local__create_merge_request', { project_id: 'g/r' }), 'silent');
+  assert.equal(mcp('mcp__gitlab-local__create_merge_request', { project_id: 'o%2Fr' }), 'silent');
   assert.equal(gateOn('gh pr create --fill', ahead), 'silent');
-  assert.equal(gateOn('glab issue create -t x', ahead), 'deny', 'an issue beside the unpushed branch is still denied');
+  assert.equal(gateOn('git switch -c probe', ahead), 'deny', 'a branch beside the unpushed branch is still denied');
 });
 
 test('branches made during the session are open work while unpushed, however they were made', () => {
@@ -317,9 +400,9 @@ test('branches made during the session are open work while unpushed, however the
 
   // A merge or pull request whose source is that branch is its own request, not a second piece of work.
   const requestFor = (toolName, toolInput) => outcome(gateIn(riders, toolInput, { tool_name: toolName }));
-  assert.equal(requestFor('mcp__gitlab-local__create_merge_request', { project_id: 'g/r', source_branch: 'chore/by-script' }), 'silent');
+  assert.equal(requestFor('mcp__gitlab-local__create_merge_request', { project_id: 'lastmile-test%2Friders', source_branch: 'chore/by-script' }), 'silent');
   assert.equal(requestFor('mcp__github__create_pull_request', { owner: 'lastmile-test', repo: 'riders', head: 'lastmile-test:chore/by-script' }), 'silent');
-  assert.equal(requestFor('mcp__gitlab-local__create_merge_request', { project_id: 'g/r', source_branch: 'fix/another' }), 'deny');
+  assert.equal(requestFor('mcp__gitlab-local__create_merge_request', { project_id: 'lastmile-test%2Friders', source_branch: 'fix/another' }), 'deny');
 
   // Linked worktrees share refs: a branch made in one is seen from the main worktree, and does not become a baseline of its own.
   const linked = pathTools.join(scratch, 'riders-linked');
@@ -372,24 +455,24 @@ test('a session branch counts only commits of its own: placeholders, gone upstre
     gitIn(own, ...gitArguments);
     gitIn(own, 'remote', 'set-url', 'origin', githubOrigin('own-commits'));
   };
-  const issue = { command: 'gh issue create -t x' };
+  const newBranch = { command: 'git switch -c probe' };
   ranScript(sessionId, own);
 
   gitIn(own, 'branch', 'base-placeholder', 'origin/main');
-  assert.equal(outcome(gateWith('Bash', issue)), 'silent', 'a placeholder at a remote base holds nothing unpushed');
+  assert.equal(outcome(gateWith('Bash', newBranch)), 'silent', 'a placeholder at a remote base holds nothing unpushed');
 
   // Pushed with an upstream, squash-merged and pruned: the upstream is configured but gone.
   addBranch(own, 'feat/merged');
   viaBare('push', '-u', 'origin', 'feat/merged');
   viaBare('push', 'origin', '--delete', 'feat/merged');
   assert.equal(gitIn(own, 'for-each-ref', '--format=%(upstream:track)', 'refs/heads/feat/merged').trim(), '[gone]');
-  assert.equal(outcome(gateWith('Bash', issue)), 'silent', 'a branch whose upstream is gone was pushed once');
+  assert.equal(outcome(gateWith('Bash', newBranch)), 'silent', 'a branch whose upstream is gone was pushed once');
 
   // A branch named like a directory in the working tree is still read as a branch.
   addBranch(own, 'docs');
   fileSystem.mkdirSync(pathTools.join(own, 'docs'));
   fileSystem.writeFileSync(pathTools.join(own, 'docs', 'page.md'), 'page\n');
-  assert.match(reasonOf(gateWith('Bash', issue)), /^ {2}- docs \(created this session, 1 unpushed commit\)$/m);
+  assert.match(reasonOf(gateWith('Bash', newBranch)), /^ {2}- docs \(created this session, 1 unpushed commit\)$/m);
   gitIn(own, 'branch', '-D', 'docs');
   fileSystem.rmSync(pathTools.join(own, 'docs'), { recursive: true, force: true });
 
@@ -417,7 +500,7 @@ test('a session branch counts only commits of its own: placeholders, gone upstre
   gitIn(own, 'add', '-A');
   gitIn(own, 'commit', '-m', 'side work');
   gitIn(own, 'switch', 'work/current');
-  const named = gateWith('mcp__gitlab-local__create_merge_request', { project_id: 'g/r', source_branch: 'other/side' });
+  const named = gateWith('mcp__gitlab-local__create_merge_request', { project_id: 'lastmile-test%2Fown-commits', source_branch: 'other/side' });
   assert.equal(outcome(named), 'deny');
   assert.match(reasonOf(named), /work\/current \(current branch, 1 unpushed commit\)/);
   assert.doesNotMatch(reasonOf(named), /other\/side/);
@@ -483,7 +566,7 @@ test('the default branch is never a session branch, and with no remote a branch 
   gitIn(fresh, 'add', '-A');
   gitIn(fresh, 'commit', '-m', 'unpushed on main');
   gitIn(fresh, 'switch', '--detach');
-  assert.equal(gateOn('gh issue create -t x', fresh, 'Bash', { session_id: 'default-later' }), 'silent', 'main was made this session, and is still not listed');
+  assert.equal(gateOn('git switch -c probe', fresh, 'Bash', { session_id: 'default-later' }), 'silent', 'main was made this session, and is still not listed');
 
   const local = pathTools.join(scratch, 'no-remote-session');
   childProcess.execFileSync('git', [...GIT_IDENTITY, 'init', local], { stdio: 'ignore' });
@@ -510,7 +593,7 @@ test('the baseline key: plain --git-common-dir resolved against the root, old-gi
   lastmile.updateState('corrupt', (latest) => {
     for (const key of Object.keys(latest.branch_baselines)) latest.branch_baselines[key] = 42;
   });
-  assert.equal(gateOn('gh issue create -t x', quiet, 'Bash', { session_id: 'corrupt' }), 'silent', 'a baseline that is not a list is absent');
+  assert.equal(gateOn('git switch -c probe', quiet, 'Bash', { session_id: 'corrupt' }), 'silent', 'a baseline that is not a list is absent');
   assert.equal(ranScript('corrupt', quiet), null);
 
   // Once a baseline exists for the repository's common directory, record takes it from the cache and asks git nothing.
@@ -550,7 +633,7 @@ test('GitLab: your open merge requests are open work, read with one glab call; G
   assert.deepEqual(takeCalls(fakeGlab), [], 'a GitHub remote never calls glab');
   takeCalls(fakeGh);
   gitIn(busy, 'remote', 'set-url', 'origin', 'ssh://git@ssh.github.com:443/o/r.git');
-  gateOn('gh issue create -t x', busy);
+  gateOn('git switch -c probe', busy);
   assert.equal(takeCalls(fakeGh).length, 1, "GitHub's SSH-over-443 host is GitHub (review 3)");
   assert.deepEqual(takeCalls(fakeGlab), []);
   gitIn(busy, 'remote', 'set-url', 'origin', githubOrigin('busy repo'));
@@ -637,7 +720,7 @@ test('both override paths, the subagent rule and its switch', () => {
   assert.ok(reason.includes('types /lastmile:split') && /^ {6}LASTMILE_SPLIT=1 +\(Bash\)$/m.test(reason)
     && /^ {6}\$env:LASTMILE_SPLIT=1; +\(PowerShell\)$/m.test(reason), 'both overrides, each prefix on its own line');
   assert.equal(gateOn('LASTMILE_SPLIT=1 git switch -c x', busy), 'ask');
-  assert.equal(gateOn('$env:LASTMILE_SPLIT=1; gh issue create -t x', busy, 'PowerShell'), 'ask');
+  assert.equal(gateOn('$env:LASTMILE_SPLIT=1; gh pr create --fill', busy, 'PowerShell'), 'ask');
   lastmile.prompt({ session_id: 'over', prompt: 'lastmile split ok', cwd: busy });
   assert.equal(gateOn('git switch -c x', busy, 'Bash', { session_id: 'over' }), 'silent', 'split ok unlocks the next creation');
   assert.equal(gateOn('git switch -c x', busy, 'Bash', { session_id: 'over' }), 'deny', 'split ok is used up');
@@ -691,7 +774,7 @@ test('a hanging gh is cut at the deadline, and four creations share one gh call'
   setGh({ sleep: 30000 });
   const ahead = pathTools.join(scratch, 'ahead');
   let started = Date.now();
-  const slow = runHook('gate', { session_id: 'slow', tool_name: 'Bash', tool_input: { command: 'gh issue create -t x' }, cwd: ahead }, { LASTMILE_DEADLINE_MS: '3000' });
+  const slow = runHook('gate', { session_id: 'slow', tool_name: 'Bash', tool_input: { command: 'git switch -c probe' }, cwd: ahead }, { LASTMILE_DEADLINE_MS: '3000' });
   assert.ok(Date.now() - started < 9000, 'answered inside the deadline');
   assert.match(slow.stdout, /deny/);
   assert.match(slow.stdout, /could not be checked:\\n {2}gh did not answer in time/);
@@ -955,7 +1038,7 @@ test('each typed-command answer echoes the command and the time, leads with the 
   assert.match(answer('lastmile status'), /^lastmile status \(\d\d:\d\d:\d\d\): lastmile is ON for this session\./);
   setGh(OPEN_PULL_REQUEST);
   gateOn('git switch -c first', busy, 'Bash', { session_id: 'echo' });
-  assert.match(answer('lastmile split ok'), /: Approved: the next new branch, issue or pull request in .* will be let through, once\./);
+  assert.match(answer('lastmile split ok'), /: Approved: the next new branch or pull request in .* will be let through, once\./);
   assert.match(answer('lastmile split ok'), /: Already approved at \d\d:\d\d:\d\d, and not used yet\. Nothing changed/, 'a resend while unused grants nothing more');
   assert.equal(gateOn('git switch -c first', busy, 'Bash', { session_id: 'echo' }), 'silent', 'the one approval is used');
   assert.match(answer('lastmile split ok'), /Already approved at \d\d:\d\d:\d\d and used\. Nothing changed/, 'a resend after use within a minute grants nothing');
@@ -1079,7 +1162,7 @@ test('control form: off, split and init-confirm are asked and applied only when 
   assert.equal(gateOn('git switch -c loose-split', busy, 'Bash', { session_id: 'loose-split' }), 'deny');
   const split = toolPayload(controlForm('split'), 'loose-split');
   assert.match(lastmile.gate(split).hookSpecificOutput.permissionDecisionReason,
-    /^lastmile: let one new branch, issue or pull request through beside open work\?\nRepository: .*busy repo\n\nApprove only if you asked for it\.$/);
+    /^lastmile: let one new branch or pull request through beside open work\?\nRepository: .*busy repo\n\nApprove only if you asked for it\.$/);
   lastmile.record(ranPayload(split));
   assert.equal(gateOn('git switch -c loose-split', busy, 'Bash', { session_id: 'loose-split' }), 'silent');
   assert.equal(gateOn('git switch -c loose-split-2', busy, 'Bash', { session_id: 'loose-split' }), 'deny', 'one creation only');

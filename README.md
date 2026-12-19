@@ -101,16 +101,19 @@ account of them:
 - the repository's git state;
 - your open pull requests, from `gh`, or merge requests, from `glab`.
 
-### No new branch, issue or pull request beside open work (`gate`)
+### No new branch or pull request beside open work (`gate`)
 
-Before a command creates a branch, an issue or a pull request, the gate reads
-the target repository's open work. The commands it recognises:
+Before a command creates a branch or a pull request, the gate reads the open
+work of the repository it targets. The commands it recognises:
 
 | Creates | Commands |
 |---|---|
-| A branch | `git switch -c`, `git checkout -b`, `git branch <new>`, `git worktree add`, `git stash branch`, `gh issue develop`, MCP `create_branch` |
-| An issue | `gh issue create`, `gh api` POST to `issues` or GraphQL `createIssue`, `glab issue create`, MCP `create_issue` |
+| A branch | `git switch -c`, `git checkout -b`, `git branch <new>`, `git worktree add`, `git stash branch`, `gh issue develop`, `gh api` POST to `git/refs` or GraphQL `createRef`, MCP `create_branch` |
 | A pull or merge request | `gh pr create`, `gh api` POST to `pulls` or GraphQL `createPullRequest`, `glab mr create`, MCP `create_pull_request` or `create_merge_request` |
+
+Creating an issue is never denied, by any route: an issue is the record work
+starts from, and new work starts at the branch. `gh issue develop` makes a
+branch, so it is gated as one.
 
 A merge request is treated as a pull request throughout, so one for the current
 branch passes through `glab` and through either MCP tool, just as
@@ -150,20 +153,25 @@ share one list, keyed by git's common directory, so a branch made in one
 worktree is seen from the main one. A branch with no unpushed commits is not
 open work.
 
-The forge is chosen from `origin`. A dotted host other than `github.com` or one
-of its subdomains (such as `ssh.github.com`, GitHub's SSH over port 443) is
-GitLab, read with one `glab` call:
+A creation that names its repository is read from the forge that named it: a
+GitLab MCP tool's `project_id` or `glab mr create -R` is GitLab, and a GitHub
+MCP tool's `owner` and `repo` or `gh -R` is GitHub. Otherwise the forge is
+chosen from `origin`. A dotted host other than `github.com` or one of its
+subdomains (such as `ssh.github.com`, GitHub's SSH over port 443) is GitLab,
+read with one `glab` call:
 
 ```text
 glab api -X GET projects/:fullpath/merge_requests -f state=opened -f scope=created_by_me -f per_page=100
 ```
 
 That call runs in the repository, so `glab` fills in `:fullpath` and the host
-from the remote. `github.com` and its subdomains, a GitHub slug named with
-`-R` or a GitHub MCP tool, and a dotless host (an SSH alias, or a GitLab on
-`localhost`) use `gh`. A repository with no origin, or with a local-path or
-`file://` origin, makes no forge call. Each command makes at most one call to
-one of the two, under the same 10-second deadline.
+from the remote. For a named project, `:fullpath` is replaced by its path,
+URL-encoded, or its numeric ID, and `glab` still takes the host from the
+working directory's repository. `github.com` and its subdomains and a dotless
+host (an SSH alias, or a GitLab on `localhost`) use `gh`. A repository with no
+origin, or with a local-path or `file://` origin, makes no forge call unless
+the creation names its repository. Each command makes at most one call to one
+of the two, under the same 10-second deadline.
 
 The `glab` form comes from the installed binary's own help (glab 1.133.0):
 - `glab api` documents `-X GET` with `-f` fields as query parameters, and the
@@ -227,8 +235,15 @@ A creation is judged in the repository its command runs in. `cd`, `pushd`,
 `Set-Location` and `git -C` move it, in order and relative to the session's
 directory, and Git Bash drive paths such as `/c/work/shop` count as
 `C:\work\shop`. A directory the gate cannot resolve, such as an unset variable
-or a command substitution, leaves the session's directory in place. A `gh`
-creation with `-R owner/name` reads that repository's pull requests.
+or a command substitution, leaves the session's directory in place.
+
+A creation that names its repository is judged against that repository:
+`gh -R owner/name`, `glab mr create -R group/project` (`--repo` and `--repo=`
+too), a GitLab MCP tool's `project_id`, and a GitHub MCP tool's `owner` and
+`repo`. Its open pull or merge requests are read there. The working
+directory's unpushed commits count only when its `origin` is that repository.
+The denial's `Repository:` line names the target, and a split approval given
+after it holds for that repository only.
 
 So a `grep`, `echo`, commit message or here-document that mentions
 `git switch -c` creates nothing, and passes.
@@ -429,7 +444,7 @@ harmless:
 | Phrase | Does |
 |---|---|
 | `lastmile status` | Shows each repository's verify state and what has not run since the last change, a split approval that has not expired, and where the decision log is |
-| `lastmile split ok` | Approves one new branch, issue or pull request in the repository last refused, within the next turn. An approval not used by then expires, and a new `lastmile split ok` grants a new one. A repeat while one waits, or within a minute of the approval once it is used, grants nothing more. Typed `lastmile` phrases do not count as turns |
+| `lastmile split ok` | Approves one new branch or pull request in the repository last refused, within the next turn. An approval not used by then expires, and a new `lastmile split ok` grants a new one. A repeat while one waits, or within a minute of the approval once it is used, grants nothing more. Typed `lastmile` phrases do not count as turns |
 | `lastmile init` | Shows the `.lastmile.json` it would write, and where (above) |
 | `lastmile init confirm` | Writes the file that `lastmile init` showed |
 | `lastmile off` | Switches every lastmile hook off for this session (the prompt and expand hooks still read your commands, and the gate still answers `control on`) |
@@ -440,7 +455,7 @@ harmless:
 
 | Id | Event | Does |
 |---|---|---|
-| `gate` | PreToolUse | Denies a new branch, issue or pull request beside open work; answers the model's control form; denies the model a Skill call for `/lastmile:off`, `split` and `init-confirm` |
+| `gate` | PreToolUse | Denies a new branch or pull request beside open work in the repository it targets; answers the model's control form; denies the model a Skill call for `/lastmile:off`, `split` and `init-confirm` |
 | `record` | PostToolUse | Records successful, unmasked runs of `.lastmile.json` commands; stores a repository's local branches at the session's first shell call there; applies a control action for the one call the gate answered |
 | `stop` | Stop | Blocks a main-session turn once when the tree changed and those commands have not run since |
 | `session` | SessionStart | Injects the core, proposes `/lastmile:init`, and stores the starting repository's local branches |
@@ -457,7 +472,7 @@ change them:
 | `LASTMILE_GATE=remind` | Denials become context only; the end-of-turn block becomes a message to you |
 | `LASTMILE_GATE=off` | Every lastmile hook exits as soon as it starts (when `node` is missing, nothing starts; see Install) |
 | `LASTMILE_DISABLE=<ids>` | A comma-separated list of hook ids to switch off, for example `stop,init` |
-| `LASTMILE_SUBAGENT_CREATE=allow` | Subagents may create branches, issues and pull requests (worktree workers) |
+| `LASTMILE_SUBAGENT_CREATE=allow` | Subagents may create branches and pull requests (worktree workers) |
 
 From narrowest to widest: `/lastmile:split` covers one action, `/lastmile:off`
 one session, the variables every session started with them, and
@@ -473,7 +488,7 @@ lastmile depends on nothing from ECC, and they coexist:
 |---|---|---|
 | `/pr`, `/prp-pr` (`git push -u origin HEAD`, then `gh pr create`) | A pull request for the current branch passes, unless another branch made this session has unpushed commits of its own. One beside another open pull request of yours is denied. | Type `/lastmile:split` when that is meant |
 | `/prp-implement` (on a clean main, `git checkout -b feat/{plan-name}`) | Passes, unless you have open pull requests, or unpushed commits on the current branch or on a branch made this session | The same |
-| `/santa-loop` (`git push -u origin HEAD` once both reviewers pass) | Nothing to check: a push creates no branch, issue or pull request | Nothing |
+| `/santa-loop` (`git push -u origin HEAD` once both reviewers pass) | Nothing to check: a push creates no branch or pull request | Nothing |
 | `/loop-start` | Nothing to check: it prints the commands that start a loop and creates nothing itself. A creation inside the loop meets the rules above. | The same as above |
 | `scripts/orchestrate-worktrees.js` (run by `/multi-workflow`, or `npm run orchestrate:tmux`) | Its Node code runs `git worktree add -b` itself, which the gate never sees at the time. When the main session started it, each worker branch with unpushed commits then counts as open work there. Each worker runs the plan's own launcher command in a tmux pane. When that command starts Claude Code, the worker is a separate session under the main-session rule. | Nothing; set `LASTMILE_SUBAGENT_CREATE=allow` only if Agent-tool subagents must branch |
 
@@ -492,10 +507,13 @@ No test runs ECC itself.
 
 ## What is not enforced, and the known ways round
 
-The hooks carry rung 8, rung 1's test and artifact runs, and the core's delivery.
-These stay with the text, because only judgement can apply them:
+The hooks carry rung 8 for branches and pull requests, rung 1's test and
+artifact runs, and the core's delivery. These stay with the text, because only
+judgement can apply them:
 
 - the avoidance test, the stop rule, rungs 2 to 7, and the self-signal;
+- an issue filed to defer adjacent finished work, which rungs 3 to 5 forbid:
+  the gate never denies an issue, so only the written rules stop it;
 - the banned sentences;
 - whether a split you approve is really separate work;
 - the ride-along judgment itself (rung 9): deploy unit, risk and
@@ -518,10 +536,17 @@ Ways round that remain, so you can watch for them:
 
 - **Commands the tokenizer cannot see:** a script file, `python -c "subprocess.run([...])"`,
   `git push origin HEAD:refs/heads/new`, a git alias (`git -c alias.nb="switch -c" nb x`),
-  `Start-Process git -ArgumentList …`, or an issue made with `curl`.
+  `Start-Process git -ArgumentList …`, or a pull request made with `curl`.
 - **GitHub Enterprise and other forges on their own host** are read with
   `glab` (above), which fails there, so every creation is denied until you use
   an override.
+- **A numeric GitLab `project_id`** cannot be matched to `origin` without a
+  second forge call, so the working directory's unpushed commits always count
+  against it, even when it names another project.
+- **A GitLab project named from a working directory on another host** is read
+  on the host `glab` takes from the working directory, else its default. A
+  project on another GitLab host then fails to read, and the creation is
+  denied. So is a `glab mr create -R` given a URL instead of a path.
 - **A GitLab on a dotless host,** such as `localhost`, is read with `gh`, which
   fails there with the same result.
 - **A repository with no origin, or a local-path origin,** makes no forge call,

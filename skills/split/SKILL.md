@@ -1,6 +1,6 @@
 ---
 name: split
-description: Lets one new branch, issue or pull request through beside open work, in the repository lastmile last refused. Only the user runs this, by typing /lastmile:split.
+description: Lets one new branch or pull request through beside open work, in the repository lastmile last refused. Only the user runs this, by typing /lastmile:split.
 disable-model-invocation: true
 ---
 
