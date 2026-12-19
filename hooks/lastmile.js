@@ -647,7 +647,8 @@ function recognise(hookPayload) {
   if (mcpMatch) {
     // GitLab's tools name the project by project_id (a URL-encoded path or a numeric ID), GitHub's by owner and repo.
     const projectId = String(toolInput.project_id ?? '');
-    const githubSlug = toolInput.owner && toolInput.repo ? `${toolInput.owner}/${toolInput.repo}` : '';
+    // Only GitLab's tools are named create_merge_request, and they ignore owner and repo.
+    const githubSlug = mcpMatch[1] !== 'create_merge_request' && toolInput.owner && toolInput.repo ? `${toolInput.owner}/${toolInput.repo}` : '';
     const repoSlug = projectId ? decodedPath(projectId) : githubSlug;
     // Both namings at once would let the one the tool ignores choose which repository is read.
     const forge = projectId && githubSlug ? 'ambiguous' : projectId ? 'gitlab' : '';

@@ -231,6 +231,10 @@ test('MCP create tools for a branch or pull request are checked; read tools are 
     tool_input: { owner: 'lastmile-test', repo: 'busy-repo', head: 'feat/y', project_id: 'other%2Fproject' }, cwd: busy });
   assert.equal(outcome(mixed), 'deny');
   assert.match(mixed.hookSpecificOutput.permissionDecisionReason, /name the repository one way/);
+  // owner and repo on a GitLab tool name nothing: the working directory's repository is judged.
+  setGh(OPEN_PULL_REQUEST);
+  assert.equal(outcome(lastmile.gate({ session_id: 'mcp-mr', tool_name: 'mcp__gitlab-local__create_merge_request',
+    tool_input: { owner: 'any', repo: 'empty', source_branch: 'feat/z' }, cwd: busy })), 'deny');
 });
 
 test('an issue is never denied, by any route, beside any open work; gh issue develop makes a branch and is', () => {
