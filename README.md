@@ -545,12 +545,16 @@ Ways round that remain, so you can watch for them:
   against it, even when it names another project.
 - **A GitLab project named from a working directory on another host** is read
   on the host `glab` takes from the working directory, else its default. A
-  project on another GitLab host then fails to read, and the creation is
-  denied. So is a `glab mr create -R` given a URL instead of a path.
+  project with the same path or ID on that host answers for it; when there is
+  none, the read fails and the creation is denied. So is a
+  `glab mr create -R` given a URL instead of a path.
+- **A `gh api` call** is judged in the working directory's repository, or the
+  one `--repo` names, not the repository in its URL.
 - **A GitLab on a dotless host,** such as `localhost`, is read with `gh`, which
-  fails there with the same result.
+  fails there with the same result, unless the creation names its project.
 - **A repository with no origin, or a local-path origin,** makes no forge call,
-  so only unpushed commits count.
+  so only unpushed commits count. A creation that names another repository is
+  read from the forge, and those commits do not count against it.
 - **PowerShell subexpressions inside double quotes,** such as
   `Write-Host "$(git switch -c x)"`, are not read. Nor is a Bash substitution
   inside double quotes that cannot be parsed.

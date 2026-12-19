@@ -264,10 +264,10 @@ pull request, run these in order and fix the first that fires:
 6. **Am I asserting something I have not opened?** Read the file, run the
    command, then say what it does.
 7. **Am I doing large work to avoid small work?** Price the concession first.
-8. **Am I opening a branch or pull request beside open work?** Put the work
-   on the open branch. A hook denies the creation, judged in the repository it
-   targets; a subagent reports what it would have created to its caller
-   instead. No hook denies an issue: rungs 3 to 5 decide whether to file one.
+8. **Am I opening a branch, issue or pull request beside open work?** Put the
+   work on the open branch. A hook denies a branch or pull request, judged in
+   the repository it targets; a subagent reports what it would have created to
+   its caller instead. No hook denies an issue: rungs 3 to 5 decide.
 9. **Am I opening a branch for a small change found along the way?** Found
    doing this work, same deploy unit as an open branch, no riskier and switches
    nothing on, reverts alone, verified: commit it there on its own. Group a
