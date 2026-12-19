@@ -10,7 +10,7 @@
 //                           stores the local branches of the repository it starts in
 //   subagent  SubagentStart injects the same core into each subagent
 //   prompt    UserPromptSubmit  counts turns, refreshes each configured repository's starting tree, and consumes
-//             `lastmile status|reset|on|off|split ok|init|init confirm`
+//             `lastmile status|reset|on|off|split ok [n]|init|init confirm`
 //   expand    UserPromptExpansion  carries out /lastmile:<action> when the user types it
 // The gate also answers the model's control form `node <this file> control <action>`, which record then applies.
 // Switches: LASTMILE_GATE=remind|off, LASTMILE_DISABLE=<ids>, LASTMILE_SUBAGENT_CREATE=allow.
@@ -101,6 +101,7 @@ function updateState(sessionId, change) {
 
 function logDecision(sessionId, event) {
   try {
+    fileSystem.mkdirSync(pathTools.dirname(sessionPath(sessionId, '.log.jsonl')), { recursive: true });
     fileSystem.appendFileSync(sessionPath(sessionId, '.log.jsonl'), JSON.stringify({ recorded_at: new Date().toISOString(), ...event }) + '\n');
   } catch (error) { /* the log is a convenience */ }
 }
@@ -142,27 +143,6 @@ function runCommand(program, commandArguments, options = {}) {
 
 function git(repo, gitArguments, timeoutMilliseconds) {
   return runCommand('git', ['-C', repo, ...gitArguments], { timeoutMilliseconds });
-}
-
-// One spelling per directory, as git prints it: a Windows 8.3 short name becomes the long name and a symbolic link its
-// target, so paths from the payload and from git compare and key alike. A path that does not exist is kept as given.
-function canonicalPath(directory) {
-  try {
-    return fileSystem.realpathSync.native(directory);
-  } catch (error) {
-    return directory;
-  }
-}
-
-// The nearest ancestor holding .git, found without running git.
-function repoRoot(directory) {
-  let candidate = pathTools.resolve(directory || '.');
-  for (;;) {
-    if (fileSystem.existsSync(pathTools.join(candidate, '.git'))) return canonicalPath(candidate);
-    const parent = pathTools.dirname(candidate);
-    if (parent === candidate) return '';
-    candidate = parent;
-  }
 }
 
 // Plain --git-common-dir prints a path relative to the repository root on some versions (a main worktree's `.git`),
@@ -283,7 +263,7 @@ function fingerprint(repo, timeoutMilliseconds = 20000) {
 // ------------------------------------------------------------------ shell parsing
 
 const WRAPPERS = new Set(['sudo', 'env', 'command', 'builtin', 'exec', 'nice', 'nohup', 'time', 'timeout', 'stdbuf', 'xargs']);
-const CHANGE_DIR = new Set(['cd', 'pushd', 'chdir', 'set-location', 'sl', 'push-location']);
+const CHANGE_DIR = new Set(['cd', 'pushd', 'chdir', 'set-location', 'sl', 'push-location', 'popd', 'pop-location']);
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'pwsh', 'powershell', 'cmd']);
 const FORGE_TOOLS = new Set(['git', 'gh', 'glab']);
 // Bash words that open a compound command; the command after them is a stage of its own.
@@ -490,12 +470,22 @@ function expandVariables(text) {
     .replace(/^~(?=$|[\\/])/, home);
 }
 
+// Where a directory change leaves the command. One the gate cannot read (a variable it cannot expand, a substitution,
+// `-`, the directory stack, no operand) is kept as typed in `unresolved` until an absolute path replaces it.
+function movedTo(operand, typed, directory, unresolved) {
+  const target = operand === undefined ? '' : expandVariables(operand);
+  if (!target || target === '-' || /[$`]/.test(target)) return { directory, unresolved: typed };
+  if (unresolved && !pathTools.isAbsolute(target)) return { directory, unresolved };
+  return { directory: pathTools.resolve(directory, target), unresolved: '' };
+}
+
 // Simple commands with their directory, the separators around them and their environment prefix.
-function splitStages(commandText, workingDir, powershell, depth = 0) {
+function splitStages(commandText, workingDir, powershell, depth = 0, unresolvedDir = '') {
   const stages = [];
   let current = [];
   let before = '';
   let directory = workingDir;
+  let unresolved = unresolvedDir;
   let environment = {};
   const tokenized = tokenize(commandText, powershell);
   const tokens = [...tokenized, { separator: '' }];
@@ -517,15 +507,16 @@ function splitStages(commandText, workingDir, powershell, depth = 0) {
     }
     if (words.length) {
       const name = programName(words[0]);
-      if (CHANGE_DIR.has(name) && words[1] && !words[1].startsWith('-')) {
-        directory = pathTools.resolve(directory, expandVariables(words[1]));
+      if (CHANGE_DIR.has(name)) {
+        const operand = name.startsWith('pop') ? undefined : words.slice(1).find((word) => !/^-./.test(word)); // options skipped; a lone `-` is kept
+        ({ directory, unresolved } = movedTo(operand, words.join(' '), directory, unresolved));
       } else if (SHELLS.has(name) && depth < 3) {
         const flagAt = words.findIndex((word, index) => index > 0 && /^(?:-[a-z]*c[a-z]*|-command|\/c)$/i.test(word));
         if (flagAt > 0 && words[flagAt + 1] !== undefined) {
-          stages.push(...splitStages(words[flagAt + 1], directory, name === 'pwsh' || name === 'powershell', depth + 1));
+          stages.push(...splitStages(words[flagAt + 1], directory, name === 'pwsh' || name === 'powershell', depth + 1, unresolved));
         }
       }
-      stages.push({ words, directory, before, after: token.separator, environment: { ...environment }, nested: depth > 0 });
+      stages.push({ words, directory, unresolved, before, after: token.separator, environment: { ...environment }, nested: depth > 0 });
       if (!powershell) environment = {}; // a bash prefix applies to one command; PowerShell's $env: lasts
     }
     current = [];
@@ -533,7 +524,7 @@ function splitStages(commandText, workingDir, powershell, depth = 0) {
   }
   for (const substitution of depth < 3 ? tokenized.substitutions : []) {
     try {
-      stages.push(...splitStages(substitution, directory, powershell, depth + 1));
+      stages.push(...splitStages(substitution, directory, powershell, depth + 1, unresolved));
     } catch (error) {
       if (!(error instanceof ParseFailure)) throw error; // an unreadable substitution hides nothing around it
     }
@@ -589,44 +580,56 @@ function creationsOf(stage) {
   const words = stage.words;
   const name = programName(words[0]);
   if (name === 'git') {
-    let directory = stage.directory;
+    let { directory, unresolved } = stage;
     let position = 1;
     while (position < words.length && words[position].startsWith('-')) {
       if (['-C', '-c', '--git-dir', '--work-tree'].includes(words[position]) && position + 1 < words.length) {
-        if (words[position] === '-C') directory = pathTools.resolve(directory, expandVariables(words[position + 1]));
+        if (words[position] === '-C') {
+          ({ directory, unresolved } = movedTo(words[position + 1], `git -C ${words[position + 1]}`, directory, unresolved));
+        }
         position += 1;
       }
       position += 1;
     }
     const branchName = position < words.length ? createdBranch(words[position].toLowerCase(), words.slice(position + 1)) : '';
-    return branchName ? [{ kind: 'branch', directory, repoSlug: '', branchName }] : [];
+    return branchName ? [{ kind: 'branch', directory, unresolved, repoSlug: '', forge: '', branchName, sourceBranch: '' }] : [];
   }
-  const repoFlag = words.findIndex((word) => word === '-R' || word === '--repo');
-  const repoJoined = words.map((word) => /^(?:-R|--repo)=(.+)$/.exec(word)).find(Boolean);
-  const repoSlug = repoJoined ? repoJoined[1] : repoFlag >= 0 && words[repoFlag + 1] ? words[repoFlag + 1] : '';
+  const repoSlug = flagValue(words, '-R', '--repo');
   const plainWords = words.slice(1).filter((word) => !word.startsWith('-')).map((word) => word.toLowerCase());
   const leading = plainWords.slice(0, 2).join(' ');
+  const at = { directory: stage.directory, unresolved: stage.unresolved, repoSlug, branchName: '?', sourceBranch: '' };
   // An issue is never gated: it is the record work starts from, and the branch is where new work starts.
   if (name === 'glab' && leading === 'mr create') {
-    return [{ kind: 'pull request', directory: stage.directory, repoSlug, forge: repoSlug ? 'gitlab' : '', branchName: '?' }];
+    return [{ ...at, kind: 'pull request', forge: repoSlug ? 'gitlab' : '', sourceBranch: flagValue(words, '-s', '--source-branch') }];
   }
   if (name !== 'gh') return [];
-  const ghKinds = { 'pr create': 'pull request', 'issue develop': 'branch' };
-  if (ghKinds[leading]) return [{ kind: ghKinds[leading], directory: stage.directory, repoSlug, branchName: '?' }];
+  const forge = repoSlug ? 'github' : '';
+  if (leading === 'pr create') {
+    return [{ ...at, kind: 'pull request', forge, sourceBranch: flagValue(words, '-H', '--head').split(':').pop() }]; // head may be owner:branch
+  }
+  if (leading === 'issue develop') return [{ ...at, kind: 'branch', forge }];
   if (plainWords[0] === 'api') {
     const joined = words.join(' ');
     const methodGiven = /(?:-X|--method)[\s=]*(\w+)/i.exec(joined);
     const posts = methodGiven ? methodGiven[1].toUpperCase() === 'POST' : /\s(?:-f|-F|--field|--raw-field|--input)[\s=]/.test(joined);
     const endpoint = /repos\/[^/\s]+\/[^/\s?]+\/(pulls|git\/refs)\/?(?:\s|$|\?)/.exec(joined);
-    if (posts && endpoint) {
-      return [{ kind: endpoint[1] === 'pulls' ? 'pull request' : 'branch', directory: stage.directory, repoSlug, branchName: '?' }];
-    }
+    if (posts && endpoint) return [{ ...at, kind: endpoint[1] === 'pulls' ? 'pull request' : 'branch', forge }];
     const mutation = /\bgraphql\b/.test(joined) && /\bcreate(PullRequest|Ref)\b/.exec(joined);
-    if (mutation) {
-      return [{ kind: mutation[1] === 'PullRequest' ? 'pull request' : 'branch', directory: stage.directory, repoSlug, branchName: '?' }];
-    }
+    if (mutation) return [{ ...at, kind: mutation[1] === 'PullRequest' ? 'pull request' : 'branch', forge }];
   }
   return [];
+}
+
+// The value of a flag given as `-R v`, `-R=v`, `--repo v` or `--repo=v`; '' when absent.
+// shortcut: the joined short form `-Rv` is not read, because a title such as `-t -Hello` would be misread as one;
+// upgrade if an agent is seen sending it.
+function flagValue(words, short, long) {
+  for (let index = 1; index < words.length; index += 1) {
+    if (words[index] === short || words[index] === long) return words[index + 1] || '';
+    const joined = [short, long].find((flag) => words[index].startsWith(`${flag}=`));
+    if (joined) return words[index].slice(joined.length + 1);
+  }
+  return '';
 }
 
 // A URL-encoded GitLab project path as a path; a stray % is kept as written.
@@ -651,10 +654,10 @@ function recognise(hookPayload) {
     const githubSlug = mcpMatch[1] !== 'create_merge_request' && toolInput.owner && toolInput.repo ? `${toolInput.owner}/${toolInput.repo}` : '';
     const repoSlug = projectId ? decodedPath(projectId) : githubSlug;
     // Both namings at once would let the one the tool ignores choose which repository is read.
-    const forge = projectId && githubSlug ? 'ambiguous' : projectId ? 'gitlab' : '';
+    const forge = projectId && githubSlug ? 'ambiguous' : projectId ? 'gitlab' : githubSlug ? 'github' : '';
     const kind = mcpMatch[1] === 'create_branch' ? 'branch' : 'pull request';
     const sourceBranch = String(toolInput.source_branch || toolInput.head || '').split(':').pop(); // GitHub's head may be owner:branch
-    return [{ kind, directory: cwd, repoSlug, forge, branchName: '?', sourceBranch, splitRequested: false }];
+    return [{ kind, directory: cwd, unresolved: '', repoSlug, forge, branchName: '?', sourceBranch, splitRequested: false }];
   }
   const commandText = toolName === 'Bash' || toolName === 'PowerShell' ? String(toolInput.command || '') : '';
   if (!PRECHECK_TOOL.test(commandText) || !PRECHECK_VERB.test(commandText)) return [];
@@ -666,6 +669,162 @@ function recognise(hookPayload) {
   }
 }
 
+// ------------------------------------------------------------------ identity
+// One identity for what a creation targets: { forge, host, repo, branch, tip, directory }. forge is github, gitlab or
+// local; host is lower case, or `?` when nothing shows it (a literal, never a wildcard); repo is the project path in
+// lower case, or a local checkout's root; directory is the root of a local checkout of the target, or ''. Approvals
+// compare repositoryKey, exactly.
+
+// One spelling per directory, as git prints it: a Windows 8.3 short name becomes the long name and a symbolic link its
+// target, so paths from the payload and from git compare and key alike. A path that does not exist is kept as given.
+function canonicalPath(directory) {
+  try {
+    return fileSystem.realpathSync.native(directory);
+  } catch (error) {
+    return directory;
+  }
+}
+
+// The nearest ancestor holding .git, found without running git.
+function repoRoot(directory) {
+  let candidate = pathTools.resolve(directory || '.');
+  for (;;) {
+    if (fileSystem.existsSync(pathTools.join(candidate, '.git'))) return canonicalPath(candidate);
+    const parent = pathTools.dirname(candidate);
+    if (parent === candidate) return '';
+    candidate = parent;
+  }
+}
+
+// Git Bash spells C:\x as /c/x, which Node on Windows resolves to <drive>:\c\x; read that back as C:\x when only it exists.
+function gitBashDirectory(directory, toolName) {
+  const drivePath = /^[A-Za-z]:\\([A-Za-z])(?:\\(.*))?$/.exec(directory);
+  if (process.platform !== 'win32' || toolName !== 'Bash' || !drivePath || fileSystem.existsSync(directory)) return directory;
+  return `${drivePath[1].toUpperCase()}:\\${drivePath[2] || ''}`;
+}
+
+// This section's own runner, so the copy in the sibling plugin needs nothing from outside it. Trimmed output, '' on failure.
+function identityGit(directory, gitArguments, timeoutMilliseconds) {
+  const result = require('node:child_process').spawnSync('git', ['-C', directory, ...gitArguments], {
+    encoding: 'utf8', timeout: Math.max(timeoutMilliseconds, 100), env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+    stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true,
+  });
+  return result.status === 0 ? String(result.stdout || '').trim() : '';
+}
+
+function remoteHost(remoteUrl) {
+  const found = /^[a-z+]+:\/\/(?:[^@/]+@)?([^/:]+)/.exec(remoteUrl) || /^(?:[^@/]+@)?([^:/]+):/.exec(remoteUrl);
+  return found ? found[1] : '';
+}
+
+// A remote URL, scp-style address or repository name as `host/path` (or the path alone), lower case, without `.git`.
+function repoLocation(text) {
+  const lower = String(text).trim().toLowerCase();
+  const location = /^[a-z+]+:\/\//.test(lower) ? lower.replace(/^[a-z+]+:\/\/(?:[^@/]+@)?([^/:]+)(?::\d+)?/, '$1')
+    : lower.replace(/^(?:[^@/]+@)?([^:/]+):/, '$1/');
+  return location.replace(/(?:\.git)?\/*$/, '').replace(/^\/+/, '');
+}
+
+const LOCAL_ORIGIN = /^(?:file:|[a-z]:[\\/]|\/|\.{1,2}[\\/]|\\\\)/;
+
+// GitHub's own hosts, and a dotless host (an SSH alias, or a GitLab on localhost), are read with gh, which reads github.com.
+// shortcut: they all key as github.com, so an SSH alias for another host shares github.com's keys; upgrade with
+// GitHub Enterprise support.
+function readWithGh(host) {
+  return !host.includes('.') || /(^|\.)github\.com$/.test(host);
+}
+
+// The forge, host and project path an origin URL names; forge local for none or a local path.
+function originIdentity(originUrl) {
+  const url = String(originUrl).trim().toLowerCase();
+  if (!url || LOCAL_ORIGIN.test(url)) return { forge: 'local', host: '', repo: '' };
+  const host = remoteHost(url);
+  const location = repoLocation(url);
+  const repo = host && location.startsWith(`${host}/`) ? location.slice(host.length + 1) : location;
+  return readWithGh(host) ? { forge: 'github', host: 'github.com', repo } : { forge: 'gitlab', host, repo };
+}
+
+// A repository named by `-R`, a GitLab project_id or GitHub's owner and repo. gh reads `HOST/OWNER/REPO`; for glab a
+// plain path is always the project path (subgroups), so its host is the origin's when origin is that project, else `?`.
+function namedIdentity(forge, name, origin) {
+  let host = remoteHost(String(name).trim().toLowerCase());
+  let repo = repoLocation(name);
+  if (host) repo = repo.slice(host.length + 1);
+  else if (forge === 'github' && repo.split('/').length === 3) [host, repo] = [repo.split('/')[0], repo.split('/').slice(1).join('/')];
+  if (forge === 'github') return { forge, host: !host || readWithGh(host) ? 'github.com' : host, repo };
+  const sameProject = origin && origin.forge === 'gitlab' && origin.repo === repo;
+  return { forge, host: host || (sameProject ? origin.host : '?'), repo };
+}
+
+function repositoryKey(identity) {
+  return `${identity.forge}:${identity.forge === 'local' ? identity.repo : `${identity.host}/${identity.repo}`}`;
+}
+
+function branchKey(identity) {
+  return `${repositoryKey(identity)}#${identity.branch}`;
+}
+
+// The checkout a directory is in: its root, its origin's identity and its current branch; null outside a repository.
+function checkoutOf(directory, timeoutMilliseconds) {
+  const root = repoRoot(directory);
+  if (!root) return null;
+  const origin = originIdentity(identityGit(root, ['remote', 'get-url', 'origin'], timeoutMilliseconds));
+  if (origin.forge === 'local') origin.repo = root;
+  return { ...origin, root, branch: identityGit(root, ['symbolic-ref', '-q', '--short', 'HEAD'], timeoutMilliseconds) };
+}
+
+// What a creation targets, and the checkout its command runs in (`here`, or null); { refusal } when the gate cannot
+// tell: a directory change it cannot resolve, or a repository named two ways. Never the session's directory instead.
+function creationTarget(creation, cwd, toolName, timeoutMilliseconds = 3000) {
+  if (creation.forge === 'ambiguous') return { refusal: 'ambiguous' };
+  if (creation.unresolved) return { refusal: 'directory', text: creation.unresolved };
+  const directory = gitBashDirectory(creation.directory || cwd, toolName);
+  if (creation.directory !== cwd && !fileSystem.existsSync(directory)) return { refusal: 'directory', text: directory };
+  const here = checkoutOf(directory, timeoutMilliseconds);
+  const named = creation.forge ? namedIdentity(creation.forge, creation.repoSlug, here) : null;
+  const target = named || (here ? { forge: here.forge, host: here.host, repo: here.repo } : { forge: 'local', host: '', repo: '' });
+  const own = Boolean(here) && repositoryKey(here) === repositoryKey(target);
+  const branch = creation.sourceBranch || (own ? here.branch : '');
+  const tip = own && branch ? identityGit(here.root, ['rev-parse', '-q', '--verify', `refs/heads/${branch}`], timeoutMilliseconds) : '';
+  return { target: { ...target, branch, tip, directory: own ? here.root : '' }, here };
+}
+
+const FORGE_NAMES = { github: 'GitHub', gitlab: 'GitLab' };
+
+// The three lines that show a target wherever one is shown; a line whose value is unknown is left out.
+function targetLines(target) {
+  const repository = target.forge === 'local' ? `Repository: ${target.repo} (local)`
+    : `Repository: ${target.repo} (${FORGE_NAMES[target.forge]}, ${target.host === '?' ? 'host unknown' : target.host})`;
+  const branch = target.branch && `Branch: ${target.branch}${target.tip ? ` (tip ${target.tip.slice(0, 7)})` : ''}`;
+  return [target.repo && repository, target.directory && `Checkout: ${target.directory}`, branch].filter(Boolean).join('\n');
+}
+
+// A target's fields for a decision-log entry.
+function targetFields(target) {
+  return { target: target ? repositoryKey(target) : '', ...(target?.branch ? { branch: target.branch } : {}),
+    ...(target?.directory ? { directory: target.directory } : {}) };
+}
+
+const REFUSED_CAP = 9;
+
+// The targets refused this session, most recent first, one entry per repository key; entries of another shape are dropped.
+function refusedTargets(list) {
+  return Array.isArray(list) ? list.filter((entry) => entry && typeof entry === 'object' && typeof entry.key === 'string') : [];
+}
+
+// The list after refusing a creation in `target`: that target first, any older entry for its key dropped, capped.
+function withRefusal(list, target, clock) {
+  const key = repositoryKey(target);
+  const entry = { key, forge: target.forge, host: target.host, repo: target.repo, branch: target.branch, tip: target.tip,
+    directory: target.directory, clock };
+  return [entry, ...refusedTargets(list).filter((older) => older.key !== key)].slice(0, REFUSED_CAP);
+}
+
+// The list as shown for a choice: `1. Repository: ...`, the other lines indented under it.
+function numberedTargets(list) {
+  return refusedTargets(list).map((entry, index) => `${index + 1}. ${targetLines(entry).split('\n').join('\n   ')}`).join('\n');
+}
+
 // ------------------------------------------------------------------ the gate
 
 // The forge CLI to run: the real one, or a test double named by LASTMILE_GH / LASTMILE_GLAB.
@@ -673,11 +832,6 @@ function forgeProgram(realName, overrideVariable) {
   const fake = String(process.env[overrideVariable] || '');
   if (!fake) return { program: realName, prefix: [] };
   return fake.endsWith('.js') ? { program: process.execPath, prefix: [fake] } : { program: fake, prefix: [] };
-}
-
-function remoteHost(remoteUrl) {
-  const found = /^[a-z+]+:\/\/(?:[^@/]+@)?([^/:]+)/.exec(remoteUrl) || /^(?:[^@/]+@)?([^:/]+):/.exec(remoteUrl);
-  return found ? found[1] : '';
 }
 
 function parsedList(listed) {
@@ -742,66 +896,45 @@ function listGitHub(creation, repo, remaining) {
 // Your open merge requests on GitLab, for the project the creation names (its path encoded, or its numeric ID), else
 // the one glab finds from the working directory:
 // `glab api -X GET projects/:fullpath/merge_requests -f state=opened -f scope=created_by_me -f per_page=100`.
-// Either way glab takes the host from the working directory's repository, else its default (glab api --help).
-function listGitLab(creation, repo, host, remaining) {
+// glab takes the host from the working directory's repository, else its default; a host the name carries that glab
+// would not take from there is passed with --hostname (glab api --help).
+function listGitLab(creation, target, here, remaining) {
   const { program, prefix } = forgeProgram('glab', 'LASTMILE_GLAB');
-  const project = creation.repoSlug ? encodeURIComponent(creation.repoSlug) : ':fullpath';
+  const project = creation.repoSlug ? encodeURIComponent(target.repo) : ':fullpath';
   const glabArguments = [...prefix, 'api', '-X', 'GET', `projects/${project}/merge_requests`,
     '-f', 'state=opened', '-f', 'scope=created_by_me', '-f', 'per_page=100'];
-  const listed = runCommand(program, glabArguments, { workingDir: repo, timeoutMilliseconds: Math.min(8000, remaining() - 1000) });
-  return forgeAnswer(listed, 'glab', host ? `glab auth login --hostname ${host}` : 'glab auth login', 'merge requests', (mergeRequest) =>
+  const hostKnown = target.host !== '?';
+  if (creation.repoSlug && hostKnown && !(here && here.forge === 'gitlab' && here.host === target.host)) glabArguments.push('--hostname', target.host);
+  const listed = runCommand(program, glabArguments, { workingDir: here ? here.root : '', timeoutMilliseconds: Math.min(8000, remaining() - 1000) });
+  return forgeAnswer(listed, 'glab', hostKnown ? `glab auth login --hostname ${target.host}` : 'glab auth login', 'merge requests', (mergeRequest) =>
     ({ branch: mergeRequest.source_branch, reference: `MR !${mergeRequest.iid}`, title: mergeRequest.title }));
-}
-
-// A remote URL, scp-style address or repository name as `host/path` (or the path alone), lower case, without `.git`.
-function repoLocation(text) {
-  const lower = String(text).toLowerCase();
-  const location = /^[a-z+]+:\/\//.test(lower) ? lower.replace(/^[a-z+]+:\/\/(?:[^@/]+@)?([^/:]+)(?::\d+)?/, '$1')
-    : lower.replace(/^(?:[^@/]+@)?([^:/]+):/, '$1/');
-  return location.replace(/(?:\.git)?\/*$/, '');
-}
-
-// Whether origin is the repository a creation names: `owner/name`, `group/subgroup/name`, `host/owner/name` or a URL.
-function originNames(originUrl, target) {
-  return `/${repoLocation(originUrl)}`.endsWith(`/${repoLocation(target)}`);
 }
 
 // Open pull or merge requests of yours (one forge call), plus the unpushed commits of the current branch and of
 // each branch made this session, and the line to show when the forge could not be read.
-function openWork(creation, repo, startedAt, sessionId = '') {
+function openWork(creation, target, here, startedAt, sessionId = '') {
   const remaining = () => DEADLINE_MILLISECONDS - (Date.now() - startedAt);
   const items = [];
   let unread = null;
-  if (creation.forge === 'ambiguous') {
-    return { items, unread: { label: 'pull or merge requests', cause: ['The call names a GitLab project_id and a GitHub owner and repo.',
-      'Fix: name the repository one way, then try again.'] } };
-  }
-  const currentBranch = repo ? git(repo, ['symbolic-ref', '-q', '--short', 'HEAD'], remaining()).output.trim() : '';
-  const originUrl = repo ? git(repo, ['remote', 'get-url', 'origin'], remaining()).output.trim().toLowerCase() : '';
-  // One forge call per command. A creation that names its repository is read from the forge that named it: GitLab
-  // for a GitLab tool's project or `glab -R`, GitHub otherwise. Else GitLab through glab when origin names a host
-  // other than github.com or its subdomains (a dotted host name), and GitHub through gh otherwise. No call at all with
-  // no origin or a local-path origin. A read that fails denies: open work it cannot see is not taken to be none.
-  const host = remoteHost(originUrl);
-  const localOrigin = !originUrl || /^(?:file:|[a-z]:[\\/]|\/|\.{1,2}[\\/]|\\\\)/.test(originUrl);
-  const originOnGitHub = !host.includes('.') || /(^|\.)github\.com$/.test(host);
-  const onGitHub = creation.forge !== 'gitlab' && (Boolean(creation.repoSlug) || originOnGitHub);
+  const repo = here ? here.root : '';
+  const currentBranch = here ? here.branch : '';
+  // One forge call per command, on the target's forge; none for a local target. A read that fails denies: open work
+  // the gate cannot see is not taken to be none.
   let listed = { requests: [] };
-  if (creation.repoSlug || !localOrigin) {
-    listed = onGitHub ? listGitHub(creation, repo, remaining) : listGitLab(creation, repo, originOnGitHub ? '' : host, remaining);
-  }
+  if (target.forge === 'github') listed = listGitHub(creation, repo, remaining);
+  else if (target.forge === 'gitlab') listed = listGitLab(creation, target, here, remaining);
   if (!listed.requests) unread = { label: listed.label, cause: listed.cause };
-  // A pull request is its source branch's own: the one the tool input names, else the current branch.
-  const source = creation.kind === 'pull request' ? creation.sourceBranch || '' : '';
-  const ownRequest = (branch) => creation.kind === 'pull request' && branch === (source || currentBranch);
+  // A pull request is its source branch's own: the target's branch.
+  const source = creation.kind === 'pull request' ? target.branch : '';
+  const ownRequest = (branch) => Boolean(source) && branch === source;
   for (const request of listed.requests || []) {
     if (ownRequest(request.branch)) continue;
     items.push({ branch: request.branch, line: `${request.branch} (${request.reference}: ${cutTitle(request.title)})` });
   }
-  // Local evidence counts only for the working directory's own repository.
+  // Local evidence counts only in a local checkout of the target: same forge, host and path.
   // shortcut: a numeric GitLab project ID is taken to be this repository, because telling it apart needs a second
   // forge call; upgrade to a project lookup if numeric IDs from another project are denied for local commits.
-  const sameRepo = !creation.repoSlug || /^\d+$/.test(creation.repoSlug) || originNames(originUrl, creation.repoSlug);
+  const sameRepo = Boolean(target.directory) || (target.forge === 'gitlab' && /^\d+$/.test(target.repo));
   const defaultRef = repo ? git(repo, ['symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD'], remaining()).output.trim() : '';
   const refs = sameRepo && repo ? branchRefs(repo, remaining()) : [];
   const local = new Map((refs || []).map((ref) => [ref.name, ref]));
@@ -859,7 +992,7 @@ function preToolAnswer(decision, reason) {
 // `node "<plugin root>/hooks/lastmile.js" control <action>`, sent as the whole command. The script only prints a
 // note; the gate decides, and the record hook applies the action for that one confirmed call.
 
-const CONTROL_EXACT = /^\s*node(?:\.exe)?\s+(?:"([^"$`]+)"|'([^']+)'|([^\s"'$`;&|<>()]+))\s+control\s+([A-Za-z-]+)\s*$/;
+const CONTROL_EXACT = /^\s*node(?:\.exe)?\s+(?:"([^"$`]+)"|'([^']+)'|([^\s"'$`;&|<>()]+))\s+control\s+([A-Za-z-]+)(?:\s+(\d+))?\s*$/;
 const CONTROL_MENTION = /lastmile\.js\b[\s\S]*\bcontrol\b/;
 // Claude Code can show a permission prompt in these modes (permission-modes docs); in any other, an ask never reaches the user.
 const PROMPTING_MODES = new Set(['default', 'acceptEdits', 'plan', 'auto']);
@@ -880,14 +1013,24 @@ function controlCall(hookPayload) {
   const found = CONTROL_EXACT.exec(commandText);
   const scriptPath = found ? found[1] || found[2] || found[3] : '';
   if (!found || !samePath(scriptPath, __filename)) return { exact: false };
-  return { exact: true, action: found[4].toLowerCase() };
+  return { exact: true, action: found[4].toLowerCase(), choice: found[5] || '' };
 }
 
-const VALID_CONTROL = 'Valid actions: status, init, on (sent at once); off, split, init-confirm (the user confirms each).';
+const VALID_CONTROL = 'Valid actions: status, init, on (sent at once); off, split [n], init-confirm (the user confirms each).';
+
+// The refused target an approval would grant, as { target }; else { why, list } saying why none is chosen.
+// Numbers are positions in the list, most recent first; the answer names the target in full, so a list that moved shows.
+function chooseRefused(state, choice) {
+  const list = refusedTargets(state.refused);
+  if (!list.length) return { why: 'nothing has been refused this session, so there is nothing to let through.', list };
+  if (!choice && list.length > 1) return { why: `${list.length} creations were refused this session; choose one by its number:`, list };
+  const chosen = list[(choice ? Number(choice) : 1) - 1]; // not a number: undefined, so the list is shown
+  return chosen ? { target: chosen } : { why: `there is no number ${choice}; choose one of these:`, list };
+}
 
 function controlAnswer(control, hookPayload, sessionId) {
   const action = control.action;
-  if (![...READ_ONLY_ACTIONS, ...LOOSENING_ACTIONS].includes(action)) {
+  if (![...READ_ONLY_ACTIONS, ...LOOSENING_ACTIONS].includes(action) || (control.choice && action !== 'split')) {
     return preToolAnswer('deny', sections(`Not done: lastmile has no action "${action}".`,
       'Valid actions:\n  status, init, on          sent at once\n  off, split, init-confirm  the user confirms each',
       'For Claude:\n  Pick the one the user asked for, or ask them which they mean.'));
@@ -895,33 +1038,39 @@ function controlAnswer(control, hookPayload, sessionId) {
   const callId = String(hookPayload.tool_use_id || '');
   if (!callId) return preToolAnswer('deny', sections(`Not done: lastmile ${action}`, 'Why: this call has no tool_use_id,\nso lastmile cannot tie the action to it.'));
   const loosening = LOOSENING_ACTIONS.includes(action);
+  const state = loadState(sessionId);
+  const chosen = action === 'split' ? chooseRefused(state, control.choice) : {};
+  const splitFields = action === 'split' ? targetFields(chosen.target) : {};
   if (loosening && hookPayload.agent_id) {
-    logDecision(sessionId, { decision: 'deny-subagent-control', action });
+    logDecision(sessionId, { decision: 'deny-subagent-control', action, ...splitFields });
     return preToolAnswer('deny', sections(`Not done: lastmile ${action}`, 'Why: a subagent cannot send it, and has no override.',
       'For the subagent:\n  Report to your caller what you wanted and why.'));
   }
   const mode = String(hookPayload.permission_mode || '');
   if (loosening && !PROMPTING_MODES.has(mode)) {
-    logDecision(sessionId, { decision: 'deny-no-prompt', action, mode });
+    logDecision(sessionId, { decision: 'deny-no-prompt', action, mode, ...splitFields });
     return preToolAnswer('deny', sections(`Not done: lastmile ${action}`,
       `Why: in permission mode "${mode || 'unknown'}" Claude Code cannot ask the user to confirm,\n`
       + `so lastmile takes ${action} only from the user.`,
       `For Claude:\n  Tell the user they can type ${USER_COMMAND[action]}.`));
   }
-  const state = loadState(sessionId);
   if (action === 'init-confirm' && !state.pending_init) {
     return preToolAnswer('deny', sections('Not done: lastmile init-confirm', 'Why: nothing has been previewed to write.',
       'For Claude:\n  Send lastmile control init first and show the user the preview.\n  Confirm only if they ask for it.'));
   }
-  updateState(sessionId, (latest) => { latest.control_calls = { ...(latest.control_calls || {}), [callId]: action }; });
-  logDecision(sessionId, { decision: loosening ? 'ask-control' : 'allow-control', action });
+  if (action === 'split' && !chosen.target) {
+    return preToolAnswer('deny', sections('Not done: lastmile split', `Why: ${chosen.why}`, numberedTargets(chosen.list),
+      chosen.list.length ? 'For Claude:\n  Show the user this list and ask which one they mean.\n'
+        + '  Then send control split <n> alone, for the user to confirm.' : ''));
+  }
+  // The split's target is pinned now, so a refusal between this question and its confirmation changes nothing.
+  const pending = { action, ...(chosen.target ? { target: chosen.target } : {}) };
+  updateState(sessionId, (latest) => { latest.control_calls = { ...(latest.control_calls || {}), [callId]: pending }; });
+  logDecision(sessionId, { decision: loosening ? 'ask-control' : 'allow-control', action, ...splitFields });
   if (!loosening) return preToolAnswer('allow', `lastmile ${action}`);
-  const question = {
-    off: 'lastmile: switch lastmile OFF for this session?',
-    split: 'lastmile: let one new branch or pull request through beside open work?\n'
-      + `Repository: ${state.last_denied || 'any repository'}`,
-    'init-confirm': `lastmile: write this file exactly as previewed?\nFile: ${state.pending_init?.path}`,
-  }[action];
+  let question = 'lastmile: switch lastmile OFF for this session?';
+  if (action === 'split') question = `lastmile: let one new branch or pull request through beside open work?\n${targetLines(chosen.target)}`;
+  if (action === 'init-confirm') question = `lastmile: write this file exactly as previewed?\nFile: ${state.pending_init?.path}`;
   return preToolAnswer('ask', sections(question, 'Approve only if you asked for it.'));
 }
 
@@ -951,30 +1100,43 @@ function gate(hookPayload) {
   }
 }
 
-// Git Bash spells C:\x as /c/x, which Node on Windows resolves to <drive>:\c\x; read that back as C:\x when only it exists.
-function gitBashDirectory(directory, toolName) {
-  const drivePath = /^[A-Za-z]:\\([A-Za-z])(?:\\(.*))?$/.exec(directory);
-  if (process.platform !== 'win32' || toolName !== 'Bash' || !drivePath || fileSystem.existsSync(directory)) return directory;
-  return `${drivePath[1].toUpperCase()}:\\${drivePath[2] || ''}`;
+// A creation whose target the gate cannot know is refused with no override: there is no repository to approve.
+function unknownTarget(found, creation, sessionId) {
+  if (found.refusal === 'ambiguous') {
+    logDecision(sessionId, { decision: 'deny-ambiguous', target: '', kind: creation.kind });
+    return preToolAnswer('deny', sections(`Not created: ${creation.kind}`,
+      'Why: the call names a GitLab project_id and a GitHub owner and repo.\nFix: name the repository one way, then try again.'));
+  }
+  logDecision(sessionId, { decision: 'deny-unresolved', target: '', directory: found.text, kind: creation.kind });
+  return preToolAnswer('deny', sections(`Not created: ${creation.kind}`,
+    `Why: it runs in a directory lastmile cannot resolve:\n  ${found.text}`,
+    'For Claude:\n  Name the directory literally, as an existing path, in cd, pushd,\n'
+    + '  Set-Location or git -C (no variable, no substitution), then try again.'));
 }
 
 function decide(hookPayload, sessionId, creations) {
   const startedAt = Date.now();
+  const remaining = () => DEADLINE_MILLISECONDS - (Date.now() - startedAt);
   const agentId = hookPayload.agent_id;
   const checked = new Map();
-  const cwd = String(hookPayload.cwd || '');
+  const cwd = String(hookPayload.cwd || process.cwd());
   for (const creation of creations) {
-    const directory = creation.directory && gitBashDirectory(creation.directory, String(hookPayload.tool_name || ''));
-    const resolvable = directory && fileSystem.existsSync(directory);
-    const repo = repoRoot(resolvable ? directory : cwd);
+    if (agentId && String(process.env.LASTMILE_SUBAGENT_CREATE || '').trim().toLowerCase() === 'allow') continue;
+    const found = creationTarget(creation, cwd, String(hookPayload.tool_name || ''), Math.min(3000, remaining()));
+    if (found.refusal) return unknownTarget(found, creation, sessionId);
+    const { target, here } = found;
+    const repo = here ? here.root : '';
     const named = creation.branchName && creation.branchName !== '?';
     if (named && repo && git(repo, ['rev-parse', '-q', '--verify', `refs/heads/${creation.branchName}`]).status === 0) continue;
-    const checkKey = `${repo}|${creation.forge || ''}|${creation.repoSlug}|${creation.kind === 'pull request'}`;
-    if (!checked.has(checkKey)) checked.set(checkKey, openWork(creation, repo, startedAt, sessionId));
+    const key = repositoryKey(target);
+    const checkKey = `${repo}|${key}|${creation.kind}|${target.branch}`;
+    if (!checked.has(checkKey)) checked.set(checkKey, openWork(creation, target, here, startedAt, sessionId));
     const { items, unread } = checked.get(checkKey);
     if (!items.length && !unread) continue;
-    const where = creation.repoSlug || repo || 'this repository';
-    const heading = `Not created: ${creation.kind}\nRepository: ${where}`;
+    const lines = targetLines(target);
+    const logged = { ...targetFields(target), kind: creation.kind };
+    const refuse = () => updateState(sessionId, (latest) => { latest.refused = withRefusal(latest.refused, target, clockTime()); });
+    const heading = `Not created: ${creation.kind}\n${lines}`;
     const openSection = items.length ? `Open work:\n${items.map((item) => `  - ${item.line}`).join('\n')}` : '';
     const unreadSection = unread
       ? `Your open ${unread.label} could not be checked:\n${unread.cause.map((line) => `  ${line}`).join('\n')}` : '';
@@ -983,33 +1145,36 @@ function decide(hookPayload, sessionId, creations) {
       + '  switches nothing on, reverts alone, verified?\n  Commit it there as its own commit. If not, the user can let one creation through.' : '';
     const state = loadState(sessionId);
     if (agentId) {
-      if (String(process.env.LASTMILE_SUBAGENT_CREATE || '').trim().toLowerCase() === 'allow') continue;
-      logDecision(sessionId, { decision: 'deny-subagent', repo: where, kind: creation.kind });
+      logDecision(sessionId, { decision: 'deny-subagent', ...logged });
       return preToolAnswer('deny', sections(heading, listing, rideAlong, 'For the subagent:\n'
         + '  Subagents cannot create a branch or pull request here, and have no override.\n'
         + '  Stop, and report to your caller what you would have created and why.'));
     }
-    const approval = liveSplit(state) || {};
-    if (approval.repo === '*' || approval.repo === where) {
-      updateState(sessionId, (latest) => { delete latest.split_ok; });
-      logDecision(sessionId, { decision: 'allow-split-ok', repo: where, kind: creation.kind });
+    const approval = liveSplit(state);
+    if (approval && approval.key === key) {
+      updateState(sessionId, (latest) => {
+        delete latest.split_ok;
+        latest.refused = refusedTargets(latest.refused).filter((entry) => entry.key !== key);
+      });
+      logDecision(sessionId, { decision: 'allow-split-ok', ...logged });
       continue;
     }
     if (creation.splitRequested && !PROMPTING_MODES.has(String(hookPayload.permission_mode || ''))) {
-      logDecision(sessionId, { decision: 'deny-no-prompt', repo: where, kind: creation.kind });
+      refuse();
+      logDecision(sessionId, { decision: 'deny-no-prompt', ...logged });
       return preToolAnswer('deny', sections(heading,
         `Why: in permission mode "${hookPayload.permission_mode || 'unknown'}" Claude Code cannot ask the user\n`
         + 'to confirm LASTMILE_SPLIT=1.', listing,
         `For Claude:\n  Tell the user what is open. They can type ${USER_COMMAND.split}.`));
     }
     if (creation.splitRequested) {
-      logDecision(sessionId, { decision: 'ask', repo: where, kind: creation.kind });
-      return preToolAnswer('ask', sections(`lastmile: create this ${creation.kind} even though work is open?\nRepository: ${where}`,
+      logDecision(sessionId, { decision: 'ask', ...logged });
+      return preToolAnswer('ask', sections(`lastmile: create this ${creation.kind} even though work is open?\n${lines}`,
         listing, 'Approve only if you asked for it.'));
     }
-    updateState(sessionId, (latest) => { latest.last_denied = where; });
-    logDecision(sessionId, { decision: 'deny', repo: where, kind: creation.kind });
-    const heldAt = items.length && repo ? otherWorktreeHolding(repo, items[0].branch, DEADLINE_MILLISECONDS - (Date.now() - startedAt)) : '';
+    refuse();
+    logDecision(sessionId, { decision: 'deny', ...logged });
+    const heldAt = items.length && repo ? otherWorktreeHolding(repo, items[0].branch, remaining()) : '';
     let firstChoice = '  1. Fix the cause above, then try again.';
     if (heldAt) firstChoice = `  1. Put this work on the open branch as its own commit,\n     in the worktree that has it checked out:\n     ${heldAt}`;
     else if (items.length) firstChoice = `  1. Put this work on the open branch as its own commit:\n     git switch ${items[0].branch}`;
@@ -1042,10 +1207,11 @@ function record(hookPayload) {
   const toolInput = hookPayload.tool_input || {};
   if (toolName === 'Bash' || toolName === 'PowerShell') takeBranchBaseline(sessionId, String(hookPayload.cwd || ''));
   const state = loadState(sessionId);
-  const controlAction = (state.control_calls || {})[String(hookPayload.tool_use_id || '')];
+  const pending = plainObject(plainObject(state.control_calls)[String(hookPayload.tool_use_id || '')]);
+  const controlAction = typeof pending.action === 'string' ? pending.action : '';
   if (controlAction) { // the gate answered this very call; for off, split and init-confirm the user confirmed it
     updateState(sessionId, (latest) => { delete (latest.control_calls || {})[hookPayload.tool_use_id]; });
-    const outcome = runAction(controlAction, hookPayload, sessionId);
+    const outcome = runAction(controlAction, hookPayload, sessionId, { pinned: pending.target });
     return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: `lastmile ${controlAction} (${clockTime()}): ${outcome}` } };
   }
   if (controlCall(hookPayload)) {
@@ -1078,7 +1244,7 @@ function record(hookPayload) {
   } catch (error) {
     return null;
   }
-  const runs = parsed.filter(statusIsItsOwn)
+  const runs = parsed.filter((stage) => statusIsItsOwn(stage) && !stage.unresolved) // a run in an unknown directory is no one's evidence
     .map((stage) => ({ repo: repoRoot(stage.directory), text: stage.words.join(' ') }))
     .filter((run) => (wanted.get(run.repo) || []).includes(run.text));
   if (!runs.length) return null;
@@ -1227,9 +1393,11 @@ function statusReport(sessionId) {
   const approval = liveSplit(state);
   if (approval) {
     const lastTurn = (state.turn || 0) > (approval.turn || 0);
-    lines.push(`Approved by you at ${approval.clock}: the next new branch or pull request in ${approval.repo}. `
+    lines.push(`Approved by you at ${approval.clock}: the next new branch or pull request in\n${targetLines(approval.target)}\n`
       + `It expires ${lastTurn ? 'when you send' : 'after'} your next message to Claude.`);
   }
+  const refused = numberedTargets(state.refused);
+  if (refused) lines.push(`Refused this session (lastmile split ok <n> lets one through):\n${refused}`);
   lines.push(`Decision log: ${pathTools.join(stateDir(), 'sessions')}`);
   return lines.join('\n');
 }
@@ -1270,14 +1438,41 @@ function confirmInit(hookPayload, sessionId) {
 }
 
 // A split approval covers the turn it was given in and the one after. Past that it is expired, wherever it is read.
+// One without a repository key is from an older version, and covers nothing.
 function liveSplit(state) {
-  const approval = state.split_ok;
-  return approval && (state.turn || 0) <= (approval.turn || 0) + 1 ? approval : null;
+  const approval = plainObject(state.split_ok);
+  return typeof approval.key === 'string' && (state.turn || 0) <= (approval.turn || 0) + 1 ? approval : null;
 }
 
 const SPLIT_REPEAT_MILLISECONDS = 60000; // a second `lastmile split ok` this soon is a resend, not a second approval
 
-// off, on, reset and split; a repeat changes nothing and says since when.
+// Split: grant one creation in a target refused this session, chosen by number, or the one the control form pinned
+// when it asked. A repeat changes nothing and says since when.
+function splitCommand(sessionId, { pinned, choice } = {}) {
+  const state = loadState(sessionId);
+  const waiting = liveSplit(state);
+  const recentlyUsed = !state.split_ok && state.split_granted && Date.now() - state.split_granted.epoch < SPLIT_REPEAT_MILLISECONDS;
+  const chosen = waiting || recentlyUsed ? {} : pinned ? { target: pinned } : chooseRefused(state, choice);
+  logDecision(sessionId, { decision: 'user-split', ...targetFields(chosen.target) });
+  if (waiting) {
+    return `Already approved at ${waiting.clock}, and not used yet. Nothing changed: it still lets one creation through, in\n`
+      + targetLines(waiting.target);
+  }
+  if (recentlyUsed) {
+    return `Already approved at ${state.split_granted.clock} and used. Nothing changed: a repeat within a minute does not `
+      + 'allow a second creation.';
+  }
+  if (!chosen.target) {
+    return [`Nothing approved: ${chosen.why}`, numberedTargets(chosen.list),
+      chosen.list.length ? 'To choose, type lastmile split ok <n> or /lastmile:split <n>.' : ''].filter(Boolean).join('\n');
+  }
+  const grant = { key: repositoryKey(chosen.target), target: chosen.target, turn: state.turn || 0, clock: clockTime(), epoch: Date.now() };
+  updateState(sessionId, (latest) => { latest.split_ok = grant; latest.split_granted = grant; });
+  return `Approved: the next new branch or pull request in this repository will be let through, once.\n${targetLines(grant.target)}\n`
+    + 'Unused, the approval expires within your next two messages to Claude.';
+}
+
+// off, on and reset; a repeat changes nothing and says since when.
 function switchCommand(action, sessionId) {
   const state = loadState(sessionId);
   if (action === 'off') {
@@ -1294,17 +1489,7 @@ function switchCommand(action, sessionId) {
     updateState(sessionId, (latest) => { for (const key of Object.keys(latest)) delete latest[key]; });
     return `lastmile is ON${state.off ? ' again' : ''}. This session's lastmile state is cleared.`;
   }
-  const waiting = liveSplit(state);
-  if (waiting) return `Already approved at ${waiting.clock}, and not used yet. Nothing changed: it still lets one creation through.`;
-  const recentlyUsed = !state.split_ok && state.split_granted && Date.now() - state.split_granted.epoch < SPLIT_REPEAT_MILLISECONDS;
-  if (recentlyUsed) {
-    return `Already approved at ${state.split_granted.clock} and used. Nothing changed: a repeat within a minute does not `
-      + 'allow a second creation.';
-  }
-  const grant = { repo: state.last_denied || '*', turn: state.turn || 0, clock: clockTime(), epoch: Date.now() };
-  updateState(sessionId, (latest) => { latest.split_ok = grant; latest.split_granted = grant; });
-  const where = grant.repo === '*' ? 'any repository' : grant.repo;
-  return `Approved: the next new branch or pull request in ${where} will be let through, once. Unused, the approval expires within your next two messages to Claude.`;
+  return '';
 }
 
 // The six actions every route reaches (slash command, the model's control form, typed phrase), plus typed reset.
@@ -1312,7 +1497,9 @@ const READ_ONLY_ACTIONS = ['status', 'init', 'on'];
 const LOOSENING_ACTIONS = ['off', 'split', 'init-confirm'];
 const TYPED_ACTIONS = { status: 'status', init: 'init', 'init confirm': 'init-confirm', 'on': 'on', off: 'off', 'split ok': 'split', reset: 'reset' };
 
-function runAction(action, hookPayload, sessionId) {
+// `chosen` is the split's choice: { pinned } from the control form, or { choice } (a number, or '') typed by the user.
+function runAction(action, hookPayload, sessionId, chosen = {}) {
+  if (action === 'split') return splitCommand(sessionId, chosen);
   logDecision(sessionId, { decision: `user-${action}` });
   if (action === 'status') return statusReport(sessionId);
   if (action === 'init') return previewInit(hookPayload, sessionId);
@@ -1326,14 +1513,14 @@ function expand(hookPayload) {
   const named = /^lastmile:([a-z-]+)$/.exec(String(hookPayload.command_name || ''));
   if (!named || ![...READ_ONLY_ACTIONS, ...LOOSENING_ACTIONS].includes(named[1])) return null;
   const sessionId = String(hookPayload.session_id || '');
-  const outcome = runAction(named[1], hookPayload, sessionId);
+  const outcome = runAction(named[1], hookPayload, sessionId, { choice: String(hookPayload.command_args || '').trim() });
   return { hookSpecificOutput: { hookEventName: 'UserPromptExpansion',
     additionalContext: `lastmile /lastmile:${named[1]} (${clockTime()}): ${outcome}\nHandled by lastmile when the user typed the command.` } };
 }
 
 function prompt(hookPayload) {
   const sessionId = String(hookPayload.session_id || '');
-  const typed = /^\s*lastmile\s+(status|reset|on|off|split\s+ok|init(?:\s+confirm)?)\s*[.!]?\s*$/i.exec(String(hookPayload.prompt || ''));
+  const typed = /^\s*lastmile\s+(status|reset|on|off|split\s+ok|init(?:\s+confirm)?)(?:\s+(\d+))?\s*[.!]?\s*$/i.exec(String(hookPayload.prompt || ''));
   if (!typed) {
     // A new turn starts from the tree as it is now, so the user's own edits between turns never count.
     // Each configured repository costs one fingerprint; one not refreshed within the budget is dropped, never
@@ -1355,7 +1542,8 @@ function prompt(hookPayload) {
     return null;
   }
   const commandWord = typed[1].toLowerCase().split(/\s+/).join(' ');
-  const outcome = runAction(TYPED_ACTIONS[commandWord], hookPayload, sessionId);
+  if (typed[2] && commandWord !== 'split ok') return null; // a number belongs to split ok only; anything else is a message to Claude
+  const outcome = runAction(TYPED_ACTIONS[commandWord], hookPayload, sessionId, { choice: typed[2] || '' });
   // Claude Code shows a UserPromptSubmit block under its own "blocked by hook" label; this text says what happened.
   const message = `lastmile ${commandWord} (${clockTime()}): ${outcome}\nHandled by lastmile; nothing was sent to Claude.`;
   return { decision: 'block', reason: message, hookSpecificOutput: { hookEventName: 'UserPromptSubmit', suppressOriginalPrompt: true } };
@@ -1413,4 +1601,5 @@ if (require.main === module && process.argv[2] === 'control') {
 }
 
 module.exports = { main, ROLES, tokenize, splitStages, recognise, gate, record, stop, session, subagent, prompt, expand, skillCore,
-  detectTestCommands, initRefusal, fingerprint, turnKey, loadState, updateState, openWork, runCommand, commonDirFrom, CORE_CHARACTER_CAP };
+  detectTestCommands, initRefusal, fingerprint, turnKey, loadState, updateState, openWork, runCommand, commonDirFrom, CORE_CHARACTER_CAP,
+  creationTarget, repositoryKey, branchKey, targetLines, targetFields, refusedTargets, withRefusal, numberedTargets };

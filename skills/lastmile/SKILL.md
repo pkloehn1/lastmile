@@ -301,6 +301,9 @@ as the whole command, alone, with nothing chained to it:
   confirm at Claude Code's prompt. Never send one of these unless the user
   asked for it. If you are not sure which action they mean, ask, naming the
   choices.
+- `split` covers one repository refused this session. When several were,
+  lastmile answers with a numbered list: show it to the user, and send
+  `control split <n>` only for the number they choose.
 
 Before every loosening step, write one line to the user naming the action, the
 reason and the prompt to come. This holds for a `LASTMILE_SPLIT=1` re-send too,

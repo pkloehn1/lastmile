@@ -65,7 +65,7 @@ Each action has three routes:
 | Preview the setup file | `/lastmile:init` | `lastmile init` | "set lastmile up here" | Nobody: it writes nothing |
 | Switch back on | `/lastmile:on` | `lastmile on` | "turn lastmile back on" | Nobody: it adds care; it works while lastmile is off |
 | Switch off for this session | `/lastmile:off` | `lastmile off` | "switch lastmile off for now" | You: the slash command or the phrase, or Yes at the prompt |
-| Let one creation through beside open work | `/lastmile:split` | `lastmile split ok` | "make the new branch anyway" | You, the same ways |
+| Let one creation through beside open work | `/lastmile:split [n]` | `lastmile split ok [n]` | "make the new branch anyway" | You, the same ways |
 | Write the previewed setup file | `/lastmile:init-confirm` | `lastmile init confirm` | "yes, write that file" | You, the same ways |
 
 How each rule is held:
@@ -80,6 +80,10 @@ How each rule is held:
   - it lets `status`, `init` and `on` run at once;
   - it asks you about `off`, `split` and `init-confirm`;
   - it denies an action that does not exist, with the list of valid ones.
+
+  `split` takes an optional number, `control split <n>`. With several refused
+  targets and no number it asks you nothing; the model gets the numbered list
+  to put to you.
 
   The `record` hook applies the action only for the call the gate answered, so
   your No changes nothing. Any other form gets no answer from the gate, the
@@ -153,12 +157,43 @@ share one list, keyed by git's common directory, so a branch made in one
 worktree is seen from the main one. A branch with no unpushed commits is not
 open work.
 
-A creation that names its repository is read from the forge that named it: a
-GitLab MCP tool's `project_id` or `glab mr create -R` is GitLab, and a GitHub
-MCP tool's `owner` and `repo` or `gh -R` is GitHub. Otherwise the forge is
-chosen from `origin`. A dotted host other than `github.com` or one of its
-subdomains (such as `ssh.github.com`, GitHub's SSH over port 443) is GitLab,
-read with one `glab` call:
+Every creation is judged against one target: forge, host, repository and
+branch. Each denial, question, answer and status report shows it in up to
+three lines, leaving out a line whose value is not known:
+
+```text
+Repository: group/project (GitLab, gitlab.example.com)
+Checkout: C:\work\project
+Branch: fix/x (tip 1a2b3c4)
+```
+
+The decision log carries the same target as a key, such as
+`gitlab:gitlab.example.com/group/project`, `github:github.com/o/r` or
+`local:C:\work\project`. An approval holds for one key, compared exactly. The
+target is worked out this way:
+
+- **Repository:** the one named by `gh -R` or `glab mr create -R` (`--repo`
+  and `=` forms too), a GitLab MCP tool's `project_id`, or a GitHub MCP tool's
+  `owner` and `repo`; else the `origin` of the directory the command runs in.
+  `gh -R` takes `OWNER/REPO`, `HOST/OWNER/REPO` or a URL. For `glab` a plain
+  path is always the project path, subgroups included, never a host.
+- **Forge:** GitLab for a GitLab tool or `glab -R`, GitHub for a GitHub tool or
+  `gh -R`. From `origin`, a dotted host other than `github.com` or one of its
+  subdomains (such as `ssh.github.com`, GitHub's SSH over port 443) is GitLab;
+  `github.com`, its subdomains and a dotless host are GitHub; no origin, or a
+  local-path origin, is `local`.
+- **Host:** `github.com` for GitHub. For a named GitLab project, the host the
+  name carries (a URL); else the working directory's, when its `origin` is the
+  same project; else `?`, shown as "host unknown", which matches only itself.
+- **Branch:** the pull request's source (`gh pr create --head` or `-H`,
+  `glab mr create --source-branch` or `-s`, MCP `head` or `source_branch`);
+  else the current branch of a checkout of the target. The tip is shown when
+  that checkout has the branch.
+
+So `git switch -c` in a checkout of `o/r` and an MCP creation naming `o/r` are
+one repository, and `o/r` on GitHub and `o/r` on GitLab are two.
+
+GitLab is read with one `glab` call:
 
 ```text
 glab api -X GET projects/:fullpath/merge_requests -f state=opened -f scope=created_by_me -f per_page=100
@@ -166,12 +201,11 @@ glab api -X GET projects/:fullpath/merge_requests -f state=opened -f scope=creat
 
 That call runs in the repository, so `glab` fills in `:fullpath` and the host
 from the remote. For a named project, `:fullpath` is replaced by its path,
-URL-encoded, or its numeric ID, and `glab` still takes the host from the
-working directory's repository. `github.com` and its subdomains and a dotless
-host (an SSH alias, or a GitLab on `localhost`) use `gh`. A repository with no
-origin, or with a local-path or `file://` origin, makes no forge call unless
-the creation names its repository. Each command makes at most one call to one
-of the two, under the same 10-second deadline.
+URL-encoded, or its numeric ID. `glab` takes the host from the working
+directory's repository; a host the name carries that differs from it is
+passed with `--hostname`. A GitHub target uses `gh`. A local target makes no
+forge call. Each command makes at most one call to one of the two, under the
+same 10-second deadline.
 
 The `glab` form comes from the installed binary's own help (glab 1.133.0):
 - `glab api` documents `-X GET` with `-f` fields as query parameters, and the
@@ -207,7 +241,8 @@ Your open pull requests could not be checked:
 
 Both ways past a denial work as for open work:
 - `LASTMILE_SPLIT=1` turns it into a prompt for you;
-- `/lastmile:split` (or `lastmile split ok`) passes the next creation.
+- `/lastmile:split` (or `lastmile split ok`) passes the next creation in a
+  target refused this session.
 
 A subagent is denied with no override. A pull or merge request for the current
 branch is denied too while the read fails: the read is what shows whether
@@ -234,16 +269,17 @@ The gate reads command structure, not text. Its tokenizer understands:
 A creation is judged in the repository its command runs in. `cd`, `pushd`,
 `Set-Location` and `git -C` move it, in order and relative to the session's
 directory, and Git Bash drive paths such as `/c/work/shop` count as
-`C:\work\shop`. A directory the gate cannot resolve, such as an unset variable
-or a command substitution, leaves the session's directory in place.
+`C:\work\shop`. A directory change the gate cannot resolve is refused, with no
+override, and the model is told to name the directory literally: an unset
+variable, a command substitution, `cd -`, `popd`, a bare `cd`, or a directory
+that does not exist. An absolute path after it resolves the command again.
 
-A creation that names its repository is judged against that repository:
-`gh -R owner/name`, `glab mr create -R group/project` (`--repo` and `--repo=`
-too), a GitLab MCP tool's `project_id`, and a GitHub MCP tool's `owner` and
-`repo`. Its open pull or merge requests are read there. The working
-directory's unpushed commits count only when its `origin` is that repository.
-The denial's `Repository:` line names the target, and a split approval given
-after it holds for that repository only.
+A creation that names its repository is judged against that repository (see
+the target, above). Its open pull or merge requests are read there. The working
+directory's unpushed commits count only when the working directory is a
+checkout of the same target: same forge, host and path. A call that names a
+GitLab `project_id` and a GitHub `owner` and `repo` together is refused with no
+override.
 
 So a `grep`, `echo`, commit message or here-document that mentions
 `git switch -c` creates nothing, and passes.
@@ -259,7 +295,9 @@ stays on one line. A main-session denial reads:
 
 ```text
 Not created: branch
-Repository: C:\work\shop
+Repository: acme/shop (GitHub, github.com)
+Checkout: C:\work\shop
+Branch: main (tip 1a2b3c4)
 
 Open work:
   - feat/cart (PR #7: Cart totals round per line, not per…)
@@ -291,7 +329,9 @@ The re-send then shows you this at the permission prompt:
 
 ```text
 lastmile: create this branch even though work is open?
-Repository: C:\work\shop
+Repository: acme/shop (GitHub, github.com)
+Checkout: C:\work\shop
+Branch: main (tip 1a2b3c4)
 
 Open work:
   - feat/cart (PR #7: Cart totals round per line, not per…)
@@ -438,13 +478,14 @@ and in practice the text stays there, so Enter sends it again. A repeat is
 harmless:
 - a second `lastmile off` says it was already off, and since when;
 - a second `lastmile split ok` while the first waits, or within a minute of
-  the first once it is used, grants no second creation;
+  the first once it is used, grants no second creation, and names the target
+  of the first;
 - a second `lastmile init confirm` says the file was already written.
 
 | Phrase | Does |
 |---|---|
-| `lastmile status` | Shows each repository's verify state and what has not run since the last change, a split approval that has not expired, and where the decision log is |
-| `lastmile split ok` | Approves one new branch or pull request in the repository last refused, within the next turn. An approval not used by then expires, and a new `lastmile split ok` grants a new one. A repeat while one waits, or within a minute of the approval once it is used, grants nothing more. Typed `lastmile` phrases do not count as turns |
+| `lastmile status` | Shows each repository's verify state and what has not run since the last change, a split approval that has not expired, the numbered list of targets refused this session, and where the decision log is |
+| `lastmile split ok [n]` | Approves one new branch or pull request, within the next turn, in a target refused this session. With one refused target, that one. With several and no number, nothing: it shows the numbered list, most recent first, and `lastmile split ok <n>` picks one. With none, nothing: nothing has been refused. The answer names the target in full, so a list that moved since you read it shows. An approval not used by then expires, and a new `lastmile split ok` grants a new one. A repeat while one waits, or within a minute of the approval once it is used, grants nothing more. Typed `lastmile` phrases do not count as turns |
 | `lastmile init` | Shows the `.lastmile.json` it would write, and where (above) |
 | `lastmile init confirm` | Writes the file that `lastmile init` showed |
 | `lastmile off` | Switches every lastmile hook off for this session (the prompt and expand hooks still read your commands, and the gate still answers `control on`) |
@@ -478,7 +519,8 @@ From narrowest to widest: `/lastmile:split` covers one action, `/lastmile:off`
 one session, the variables every session started with them, and
 `claude plugin disable lastmile@lastmile` disables the plugin. Each session's
 state and decision log is kept under Claude Code's plugin data directory. Files
-older than 14 days are pruned.
+older than 14 days are pruned. Each log entry about a creation or an approval
+carries `target` (the key above), and `branch` and `directory` when known.
 
 ## With ECC
 
@@ -541,21 +583,27 @@ Ways round that remain, so you can watch for them:
   `glab` (above), which fails there, so every creation is denied until you use
   an override. A creation that names its repository is read with `gh` on its
   default host instead, where a repository with the same path answers for it.
+  A dotless host (an SSH alias) is keyed as `github.com`.
 - **A numeric GitLab `project_id`** cannot be matched to `origin` without a
   second forge call, so the working directory's unpushed commits always count
-  against it, even when it names another project.
-- **A GitLab project named from a working directory on another host** is read
-  on the host `glab` takes from the working directory, else its default. A
-  project with the same path or ID on that host answers for it; when there is
-  none, the read fails and the creation is denied. So is a
-  `glab mr create -R` given a URL instead of a path.
+  against it, even when it names another project. Its key is
+  `gitlab:?/<id>`, so an approval for it does not cover the same project named
+  by its path.
+- **A GitLab project named by its path alone, from a working directory that is
+  not a checkout of it,** has host `?`. It is read on the host `glab` takes
+  from the working directory, else its default, and a project with the same
+  path there answers for it. Its key differs from the same project's key in
+  its own checkout, so an approval for one does not cover the other.
+- **A joined short flag** such as `-Rowner/name` or `-Hbranch` is not read:
+  the repository then comes from `origin`, and the branch from the checkout.
 - **A `gh api` call** is judged in the working directory's repository, or the
   one `--repo` names, not the repository in its URL.
 - **A GitLab on a dotless host,** such as `localhost`, is read with `gh`, which
   fails there with the same result, unless the creation names its project.
 - **A repository with no origin, or a local-path origin,** makes no forge call,
   so only unpushed commits count. A creation that names another repository is
-  read from the forge, and those commits do not count against it.
+  read from the forge, and those commits do not count against it. Its key is
+  its checkout's root, so each linked worktree of it is a target of its own.
 - **PowerShell subexpressions inside double quotes,** such as
   `Write-Host "$(git switch -c x)"`, are not read. Nor is a Bash substitution
   inside double quotes that cannot be parsed.
