@@ -539,7 +539,8 @@ Ways round that remain, so you can watch for them:
   `Start-Process git -ArgumentList …`, or a pull request made with `curl`.
 - **GitHub Enterprise and other forges on their own host** are read with
   `glab` (above), which fails there, so every creation is denied until you use
-  an override.
+  an override. A creation that names its repository is read with `gh` on its
+  default host instead, where a repository with the same path answers for it.
 - **A numeric GitLab `project_id`** cannot be matched to `origin` without a
   second forge call, so the working directory's unpushed commits always count
   against it, even when it names another project.
