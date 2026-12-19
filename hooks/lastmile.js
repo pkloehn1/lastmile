@@ -647,10 +647,13 @@ function recognise(hookPayload) {
   if (mcpMatch) {
     // GitLab's tools name the project by project_id (a URL-encoded path or a numeric ID), GitHub's by owner and repo.
     const projectId = String(toolInput.project_id ?? '');
-    const repoSlug = projectId ? decodedPath(projectId) : toolInput.owner && toolInput.repo ? `${toolInput.owner}/${toolInput.repo}` : '';
+    const githubSlug = toolInput.owner && toolInput.repo ? `${toolInput.owner}/${toolInput.repo}` : '';
+    const repoSlug = projectId ? decodedPath(projectId) : githubSlug;
+    // Both namings at once would let the one the tool ignores choose which repository is read.
+    const forge = projectId && githubSlug ? 'ambiguous' : projectId ? 'gitlab' : '';
     const kind = mcpMatch[1] === 'create_branch' ? 'branch' : 'pull request';
     const sourceBranch = String(toolInput.source_branch || toolInput.head || '').split(':').pop(); // GitHub's head may be owner:branch
-    return [{ kind, directory: cwd, repoSlug, forge: projectId ? 'gitlab' : '', branchName: '?', sourceBranch, splitRequested: false }];
+    return [{ kind, directory: cwd, repoSlug, forge, branchName: '?', sourceBranch, splitRequested: false }];
   }
   const commandText = toolName === 'Bash' || toolName === 'PowerShell' ? String(toolInput.command || '') : '';
   if (!PRECHECK_TOOL.test(commandText) || !PRECHECK_VERB.test(commandText)) return [];
@@ -768,6 +771,10 @@ function openWork(creation, repo, startedAt, sessionId = '') {
   const remaining = () => DEADLINE_MILLISECONDS - (Date.now() - startedAt);
   const items = [];
   let unread = null;
+  if (creation.forge === 'ambiguous') {
+    return { items, unread: { label: 'pull or merge requests', cause: ['The call names a GitLab project_id and a GitHub owner and repo.',
+      'Fix: name the repository one way, then try again.'] } };
+  }
   const currentBranch = repo ? git(repo, ['symbolic-ref', '-q', '--short', 'HEAD'], remaining()).output.trim() : '';
   const originUrl = repo ? git(repo, ['remote', 'get-url', 'origin'], remaining()).output.trim().toLowerCase() : '';
   // One forge call per command. A creation that names its repository is read from the forge that named it: GitLab

@@ -225,6 +225,12 @@ test('MCP create tools for a branch or pull request are checked; read tools are 
     assert.equal(outcome(lastmile.gate({ session_id: 'mcp', tool_name: toolName, tool_input: toolInput, cwd: busy })), 'deny', toolName);
   }
   assert.equal(outcome(lastmile.gate({ session_id: 'mcp', tool_name: 'mcp__github__get_issue', tool_input: {}, cwd: busy })), 'silent');
+  // A project_id beside owner and repo must not move the check to a project with no open work.
+  setGlab([]);
+  const mixed = lastmile.gate({ session_id: 'mcp-mixed', tool_name: 'mcp__github__create_pull_request',
+    tool_input: { owner: 'lastmile-test', repo: 'busy-repo', head: 'feat/y', project_id: 'other%2Fproject' }, cwd: busy });
+  assert.equal(outcome(mixed), 'deny');
+  assert.match(mixed.hookSpecificOutput.permissionDecisionReason, /name the repository one way/);
 });
 
 test('an issue is never denied, by any route, beside any open work; gh issue develop makes a branch and is', () => {
@@ -244,6 +250,7 @@ test('an issue is never denied, by any route, beside any open work; gh issue dev
       assert.equal(outcome(lastmile.gate({ session_id: 'issues', tool_name: toolName, tool_input: toolInput, cwd, permission_mode: 'default' })), 'silent', toolName);
     }
     assert.equal(gateOn('gh issue develop 3', cwd), 'deny', 'gh issue develop creates a branch');
+    assert.equal(gateOn('gh issue create -t x && git switch -c beside-issue', cwd), 'deny', 'a branch made after an issue');
   }
   setGlab([]);
 });
