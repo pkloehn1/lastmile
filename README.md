@@ -271,7 +271,8 @@ The gate reads command structure, not text. Its tokenizer understands:
 - `git -C`, `cd x &&`, wrappers such as `sudo` and `xargs`, and `bash -c` style payloads.
 
 A creation is judged in the repository its command runs in. `cd`, `pushd`,
-`Set-Location` and `git -C` move it, also behind `command` or `builtin`, in
+`Set-Location` and `git -C` move it, also behind `command`, `builtin` or `time`
+and their options, in
 order and relative to the session's directory, and Git Bash drive paths such
 as `/c/work/shop` count as `C:\work\shop`. A directory change the gate cannot
 resolve is refused, with no override, and the model is told to name the
@@ -304,16 +305,19 @@ no override, because the gate cannot tell which repository is meant:
   `gh` and `glab` take the last: `-R a/b --repo c/d`, `-H x --head y`, or
   `GH_REPO=a/b` with `-R c/d`;
 - a `-R`, `-H` or `-s` that may be another flag's value: a joined form such as
-  `-Rx` right after a flag (`--name -Rx`), an exact form right after a flag
-  that takes a value (`--title -H x`), or one holding a space
-  (`--name "-R o/r"`); `--draft -R o/r` and `--fill -R o/r` pass;
+  `-Rx` right after a flag (`--name -Rx`), an exact or `--repo=` form right
+  after a flag of that tool that takes a value (`--title -H x`), a short
+  cluster holding the letter (`-cR o/r`), or one holding a space
+  (`--name "-R o/r"`); `--draft -R o/r`, `-d -R o/r` and `--fill -R o/r` pass
+  for `gh`;
 - `GH_REPO`, `GH_HOST`, `GIT_DIR` or `GIT_WORK_TREE` set by the command for
   what follows (`export`, `declare -x`, cmd's `set`, a bare assignment, or
   PowerShell's `$env:NAME = …` in any spacing): every later creation in that
   command is refused, naming the variable;
 - a GitLab `project_id` and a GitHub `owner` and `repo` in one call;
 - `--git-dir`, `--work-tree`, or a `GIT_DIR=`, `GIT_WORK_TREE=` or `GH_HOST=`
-  prefix, which move git or `gh` off any checkout the gate can judge;
+  prefix, given directly or through `env`, which move git or `gh` off any
+  checkout the gate can judge;
 - a GraphQL `createPullRequest` or `createRef`, which names its repository by
   an ID; the model is told to use `gh pr create` or the REST endpoint.
 
@@ -634,7 +638,9 @@ Ways round that remain, so you can watch for them:
   so it shares that host's keys.
 - **`GH_REPO`, `GH_HOST`, `GIT_DIR` or `GIT_WORK_TREE` in the environment
   Claude Code started with** is not read. `gh` then reads that repository while
-  the gate judges the working directory's.
+  the gate judges the working directory's. Nor is one set by `read`, `eval`,
+  `source` or `.`, or in PowerShell by `Set-Item env:`, `New-Item env:` or
+  `[Environment]::SetEnvironmentVariable`.
 - **A flag that takes a value and is missing from the gate's list** lets the
   `-R`, `-H` or `-s` after it be read as a flag, though `gh` or `glab` reads it
   as that flag's value.

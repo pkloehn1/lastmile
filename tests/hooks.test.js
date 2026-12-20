@@ -528,6 +528,37 @@ test('&> and &>> are redirections, not a background &', () => {
   }
 });
 
+test('env NAME=VALUE words count as the stage’s prefix; wrapper options do not hide a cd or a directory option', () => {
+  setGh({ byDirectory: { 'busy repo': OPEN_PULL_REQUEST, quiet: OPEN_PULL_REQUEST } });
+  assert.equal(judged('env GH_REPO=homelab/other gh issue develop 5').target, 'github:github.com/homelab/other');
+  for (const commandText of [`env GIT_DIR="${busy}/.git" git switch -c x`, 'env GH_HOST=other.example.invalid gh pr create --fill',
+    `env -iC "${busy}" git switch -c x`, `sudo -nD "${busy}" git switch -c x`]) {
+    assert.equal(judged(commandText).decision, 'deny-unresolved', commandText);
+  }
+  setGh({ byDirectory: { 'busy repo': OPEN_PULL_REQUEST } });
+  for (const commandText of [`command -p cd "${busy}"; git switch -c x`, `command -- cd "${busy}"; git switch -c x`,
+    `builtin -- cd "${busy}"; git switch -c x`, `time cd "${busy}"; git switch -c x`]) {
+    assert.equal(judged(commandText).target, 'github:github.com/lastmile-test/busy-repo', commandText);
+  }
+});
+
+test('a repository or source flag inside a short cluster, or as --long= after a value-taking flag, is refused; each tool has its own value flags', () => {
+  setGh(OPEN_PULL_REQUEST);
+  for (const commandText of ['gh issue develop 5 -cR other/r', 'gh issue develop 5 -cRother/r', 'gh pr create -dR o/r', 'gh pr create -fR o/r',
+    'gh pr create -dH x', 'gh issue develop 5 --name --repo=other/r', 'gh issue develop 5 -n --repo=other/r', 'gh pr create --title --head=x',
+    'glab mr create --title --source-branch=x', 'glab mr create -d -R g/p']) {
+    assert.equal(judged(commandText).decision, 'deny-ambiguous', commandText);
+  }
+  assert.equal(judged('gh pr create -d -R homelab/other').target, 'github:github.com/homelab/other', "gh's -d is --draft, which takes no value");
+});
+
+test('a refused_count that is not an integer does not hide later refusals', () => {
+  setGh(OPEN_PULL_REQUEST);
+  lastmile.updateState('count-bad', (state) => { state.refused_count = 'x'; });
+  assert.equal(gateOn('git switch -c x', busy, 'Bash', { session_id: 'count-bad' }), 'deny');
+  assert.match(lastmile.prompt({ session_id: 'count-bad', prompt: 'lastmile status', cwd: busy }).reason, /^1\. Repository: lastmile-test\/busy-repo/m);
+});
+
 test('a refusal number is never given twice in a session, until reset', () => {
   const [first, second, third] = ['count-a', 'count-b', 'count-c'].map(makeRepo);
   setGh(OPEN_PULL_REQUEST);
