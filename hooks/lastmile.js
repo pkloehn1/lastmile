@@ -318,6 +318,8 @@ function tokenize(commandText, powershell) {
       for (const delimiter of pendingHeredocs.splice(0)) position = skipHeredocBody(commandText, position, delimiter);
     } else if (char === '#' && !inWord) {
       while (position < commandText.length && commandText[position] !== '\n') position += 1;
+    } else if (pair === '&>' && !powershell) { // `&>` and `&>>` redirect both streams; the `>` is read next
+      position += 1;
     } else if (pair === '&&' || pair === '||') {
       finishWord();
       tokens.push({ separator: pair });
@@ -481,6 +483,8 @@ function movedTo(operand, typed, directory, unresolved) {
 
 const LIST_GOES_ON = new Set(['&&', '||', '|']);
 const OPENS_GROUP = /^(?:if|then|else|elif|do|while|until|for|case|select|\{|\}|!)$/;
+const EXPORTS = /^(?:export|declare|typeset|local|readonly|set)$/i; // `set` is cmd's
+const REPOSITORY_VARIABLE = /^(?:GH_REPO|GH_HOST|GIT_DIR|GIT_WORK_TREE)(?:=|$)/i;
 
 // Simple commands with their directory, the separators around them and their environment prefix.
 // A directory change moves the stages after its and-or list only when nothing can skip it or run it apart: it starts
@@ -494,6 +498,8 @@ function splitStages(commandText, workingDir, powershell, depth = 0, unresolvedD
   let chained = null; // where a directory change leaves the stages joined to it by &&
   let moved = null; // the current and-or list's directory change: as typed, and where the stages after the list run
   let grouped = false;
+  let changedDirectory = false;
+  let exported = ''; // a command that set a variable naming the repository, for every stage after it
   let environment = {};
   const tokenized = tokenize(commandText, powershell);
   const tokens = [...tokenized, { separator: '' }];
@@ -506,13 +512,25 @@ function splitStages(commandText, workingDir, powershell, depth = 0, unresolvedD
     let words = current;
     if (words.length && !powershell && OPENS_GROUP.test(words[0])) grouped = true;
     while (words.length && !powershell && RESERVED_WORDS.has(words[0])) words = words.slice(1);
+    // A variable set for the rest of the command, not as one command's prefix: its value is not followed, so it refuses.
+    const setsRepository = words.length && (EXPORTS.test(words[0]) ? words.slice(1).some((word) => REPOSITORY_VARIABLE.test(word))
+      : powershell ? /^\$env:\w+=?$/i.test(words[0]) && REPOSITORY_VARIABLE.test(words[0].slice(5))
+        : words.every((word) => /^[A-Za-z_]\w*=/.test(word)) && words.some((word) => REPOSITORY_VARIABLE.test(word)));
+    const setting = setsRepository ? words.join(' ') : '';
     while (words.length && /^(?:\$env:)?[A-Za-z_]\w*=/i.test(words[0])) {
       const assignment = words.shift();
       const equals = assignment.indexOf('=');
       environment[assignment.slice(0, equals).split(':').pop().toUpperCase()] = assignment.slice(equals + 1);
     }
+    let runsElsewhere = '';
     if (words.length && WRAPPERS.has(programName(words[0]))) {
-      const position = words.findIndex((word) => FORGE_TOOLS.has(programName(word)) || SHELLS.has(programName(word)));
+      const wrapper = programName(words[0]);
+      const position = words.findIndex((word, index) => FORGE_TOOLS.has(programName(word)) || SHELLS.has(programName(word))
+        || (index === 1 && (wrapper === 'command' || wrapper === 'builtin') && CHANGE_DIR.has(programName(word))));
+      const directoryOption = { env: /^(?:-C|--chdir)/, sudo: /^(?:-D|--chdir)/ }[wrapper];
+      if (position > 0 && directoryOption && words.slice(1, position).some((word) => directoryOption.test(word))) {
+        runsElsewhere = words.slice(0, position).join(' ');
+      }
       words = position >= 0 ? words.slice(position) : [];
     }
     if (words.length) {
@@ -520,6 +538,7 @@ function splitStages(commandText, workingDir, powershell, depth = 0, unresolvedD
       const onChain = Boolean(chained) && before === '&&';
       let { directory, unresolved } = onChain ? chained : moved ? { directory: settled.directory, unresolved: moved.typed } : settled;
       if (CHANGE_DIR.has(name)) {
+        changedDirectory = true;
         const operand = name.startsWith('pop') ? undefined : words.slice(1).find((word) => !/^-./.test(word)); // options skipped; a lone `-` is kept
         const typed = words.join(' ');
         ({ directory, unresolved } = movedTo(operand, typed, directory, unresolved));
@@ -530,14 +549,17 @@ function splitStages(commandText, workingDir, powershell, depth = 0, unresolvedD
         if (SHELLS.has(name) && depth < 3) {
           const flagAt = words.findIndex((word, index) => index > 0 && /^(?:-[a-z]*c[a-z]*|-command|\/c)$/i.test(word));
           if (flagAt > 0 && words[flagAt + 1] !== undefined) {
-            stages.push(...splitStages(words[flagAt + 1], directory, name === 'pwsh' || name === 'powershell', depth + 1, unresolved));
+            stages.push(...splitStages(words[flagAt + 1], directory, name === 'pwsh' || name === 'powershell', depth + 1,
+              unresolved || runsElsewhere || exported));
           }
         }
         chained = after === '&&' && onChain ? chained : null;
       }
-      stages.push({ words, directory, unresolved, before, after, environment: { ...environment }, nested: depth > 0 });
+      stages.push({ words, directory, unresolved: unresolved || runsElsewhere || exported, before, after, environment: { ...environment },
+        nested: depth > 0 });
       if (!powershell) environment = {}; // a bash prefix applies to one command; PowerShell's $env: lasts
     }
+    exported = exported || setting;
     if (after && '(){}`'.includes(after)) grouped = true;
     if (!LIST_GOES_ON.has(after) && after !== '(' && after !== '{') { // the and-or list ends; `&` runs all of it apart
       if (moved) settled = after === '&' ? { directory: settled.directory, unresolved: moved.typed } : moved.leaves;
@@ -547,9 +569,13 @@ function splitStages(commandText, workingDir, powershell, depth = 0, unresolvedD
     current = [];
     before = after;
   }
+  // shortcut: a quoted substitution is read after the whole command, not where it stands, so any directory change in the
+  // command leaves it unresolved; upgrade by recording in tokenize where each substitution stands.
+  const substitutionUnresolved = (changedDirectory && 'a $(…) substitution in a command that changes directory') || exported
+    || settled.unresolved;
   for (const substitution of depth < 3 ? tokenized.substitutions : []) {
     try {
-      stages.push(...splitStages(substitution, settled.directory, powershell, depth + 1, settled.unresolved));
+      stages.push(...splitStages(substitution, workingDir, powershell, depth + 1, substitutionUnresolved));
     } catch (error) {
       if (!(error instanceof ParseFailure)) throw error; // an unreadable substitution hides nothing around it
     }
@@ -604,8 +630,9 @@ function creationsIn(stage) {
 function creationsOf(stage) {
   const words = stage.words;
   const name = programName(words[0]);
-  // GIT_DIR, GIT_WORK_TREE, --git-dir and --work-tree move git, and gh and glab through it, off any checkout to judge.
-  const gitEnvironment = ['GIT_DIR', 'GIT_WORK_TREE'].find((variable) => variable in stage.environment);
+  // GIT_DIR, GIT_WORK_TREE, --git-dir and --work-tree move git, and gh and glab through it, off any checkout to judge;
+  // GH_HOST moves gh to another host.
+  const gitEnvironment = ['GIT_DIR', 'GIT_WORK_TREE', 'GH_HOST'].find((variable) => variable in stage.environment);
   let elsewhere = gitEnvironment ? `${gitEnvironment}=${stage.environment[gitEnvironment]}` : '';
   if (name === 'git') {
     let { directory, unresolved } = stage;
@@ -623,21 +650,27 @@ function creationsOf(stage) {
     const branchName = position < words.length ? createdBranch(words[position].toLowerCase(), words.slice(position + 1)) : '';
     return branchName ? [{ kind: 'branch', directory, unresolved: elsewhere || unresolved, repoSlug: '', forge: '', branchName, sourceBranch: '' }] : [];
   }
-  const repository = oneValue([...flagValues(words, '-R', '--repo'), name === 'gh' ? stage.environment.GH_REPO : '']);
+  const repositoryFlags = flagValues(words, '-R', '--repo');
+  const repository = oneValue([...repositoryFlags, name === 'gh' ? stage.environment.GH_REPO : '']);
   const plainWords = words.slice(1).filter((word) => !word.startsWith('-')).map((word) => word.toLowerCase());
   const leading = plainWords.slice(0, 2).join(' ');
   const at = { directory: stage.directory, unresolved: elsewhere || stage.unresolved, repoSlug: repository.value, branchName: '?',
-    sourceBranch: '', ambiguous: repository.twice && `its repository is named more than once: ${repository.twice}` };
-  const withSource = (named) => (named.twice && !at.ambiguous ? { ambiguous: `its source branch is named more than once: ${named.twice}` }
-    : { sourceBranch: named.value });
+    sourceBranch: '', ambiguous: (repositoryFlags.doubt && `its repository may be another flag's value: ${repositoryFlags.doubt}`)
+      || (repository.twice && `its repository is named more than once: ${repository.twice}`) };
+  const withSource = (flags, toBranch = (value) => value) => {
+    const named = oneValue(flags.map(toBranch));
+    const why = (flags.doubt && `its source branch may be another flag's value: ${flags.doubt}`)
+      || (named.twice && `its source branch is named more than once: ${named.twice}`);
+    return why && !at.ambiguous ? { ambiguous: why } : { sourceBranch: named.value };
+  };
   // An issue is never gated: it is the record work starts from, and the branch is where new work starts.
   if (name === 'glab' && leading === 'mr create') {
-    return [{ ...at, kind: 'pull request', forge: at.repoSlug ? 'gitlab' : '', ...withSource(oneValue(flagValues(words, '-s', '--source-branch'))) }];
+    return [{ ...at, kind: 'pull request', forge: at.repoSlug ? 'gitlab' : '', ...withSource(flagValues(words, '-s', '--source-branch')) }];
   }
   if (name !== 'gh') return [];
   const forge = at.repoSlug ? 'github' : '';
   if (leading === 'pr create') { // head may be owner:branch
-    return [{ ...at, kind: 'pull request', forge, ...withSource(oneValue(flagValues(words, '-H', '--head').map((head) => head.split(':').pop()))) }];
+    return [{ ...at, kind: 'pull request', forge, ...withSource(flagValues(words, '-H', '--head'), (head) => head.split(':').pop()) }];
   }
   if (leading === 'issue develop') return [{ ...at, kind: 'branch', forge }];
   if (plainWords[0] === 'api') {
@@ -660,15 +693,30 @@ function creationsOf(stage) {
   return [];
 }
 
-// Every value a flag is given, as `-R v`, `-Rv`, `-R=v`, `--repo v` or `--repo=v`. A joined short form may misread a
-// value that starts with the flag (a title `-Hello` read as head `ello`); that only refuses more.
+// shortcut: the value-taking flags of gh pr create, gh issue develop and glab mr create that agents send; a flag after
+// another value-taking flag is still read as a flag, so add any such flag seen misread.
+const VALUE_FLAGS = new Set(['-t', '--title', '-b', '--body', '-F', '--body-file', '-B', '--base', '-a', '--assignee', '-l', '--label',
+  '-m', '--milestone', '-r', '--reviewer', '-T', '--template', '-p', '--project', '-n', '--name', '--branch-repo', '-d', '--description',
+  '--target-branch', '-R', '--repo', '-H', '--head', '-s', '--source-branch']);
+
+// Every value a flag is given, as `-R v`, `-Rv`, `-R=v`, `--repo v` or `--repo=v`. `doubt` is set to a match that may be
+// another flag's value: a joined form after a flag word, an exact form after a value-taking flag, or one holding a space.
 function flagValues(words, short, long) {
   const values = [];
   for (let index = 1; index < words.length; index += 1) {
-    const word = words[index];
-    if (word === short || word === long) values.push(words[(index += 1)] || '');
-    else if (word.startsWith(`${long}=`)) values.push(word.slice(long.length + 1));
-    else if (word.startsWith(short)) values.push(word.slice(short.length).replace(/^=/, ''));
+    const [previous, word] = [words[index - 1], words[index]];
+    let value;
+    if (word === short || word === long) {
+      value = words[(index += 1)] || '';
+      if (VALUE_FLAGS.has(previous)) values.doubt = word;
+    } else if (word.startsWith(`${long}=`)) {
+      value = word.slice(long.length + 1);
+    } else if (word.startsWith(short)) {
+      value = word.slice(short.length).replace(/^=/, '');
+      if (previous.startsWith('-') && !previous.includes('=')) values.doubt = word;
+    } else continue;
+    if (/\s/.test(word) || /\s/.test(value)) values.doubt = word;
+    values.push(value);
   }
   return values;
 }
@@ -825,7 +873,9 @@ function creationTarget(creation, cwd, toolName, timeoutMilliseconds = 3000) {
   if (creation.unreadable) return { refusal: 'unreadable', text: creation.unreadable };
   if (creation.unresolved) return { refusal: 'directory', text: creation.unresolved };
   const directory = gitBashDirectory(creation.directory || cwd, toolName);
-  if (creation.directory !== cwd && !fileSystem.existsSync(directory)) return { refusal: 'directory', text: directory };
+  if (creation.directory !== cwd && !fileSystem.statSync(directory, { throwIfNoEntry: false })?.isDirectory()) {
+    return { refusal: 'directory', text: directory };
+  }
   const here = checkoutOf(directory, timeoutMilliseconds);
   const named = creation.forge ? namedIdentity(creation.forge, creation.repoSlug, here) : null;
   const target = named || (here ? { forge: here.forge, host: here.host, repo: here.repo } : { forge: 'local', host: '', repo: '' });
@@ -861,12 +911,12 @@ function refusedTargets(list) {
 }
 
 // The list after refusing a creation in `target`: an entry for its key is updated where it stands and keeps its
-// number, so a number once shown names one target until that entry is used; a new key is numbered next, at the end.
-function withRefusal(list, target, clock) {
+// number; a new key is added at the end as `next`, a number the session has never given.
+function withRefusal(list, target, clock, next) {
   const key = repositoryKey(target);
   const entries = refusedTargets(list);
   const older = entries.find((entry) => entry.key === key);
-  const entry = { key, number: older ? older.number : Math.max(0, ...entries.map((each) => each.number)) + 1, forge: target.forge,
+  const entry = { key, number: older ? older.number : next, forge: target.forge,
     host: target.host, repo: target.repo, branch: target.branch, tip: target.tip, directory: target.directory, clock };
   return older ? entries.map((each) => (each === older ? entry : each)) : [...entries, entry].slice(-REFUSED_CAP);
 }
@@ -1196,7 +1246,11 @@ function decide(hookPayload, sessionId, creations) {
     if (!items.length && !unread) continue;
     const lines = targetLines(target);
     const logged = { ...targetFields(target), kind: creation.kind };
-    const refuse = () => updateState(sessionId, (latest) => { latest.refused = withRefusal(latest.refused, target, clockTime()); });
+    const refuse = () => updateState(sessionId, (latest) => {
+      const next = Math.max(latest.refused_count || 0, ...refusedTargets(latest.refused).map((entry) => entry.number)) + 1;
+      latest.refused = withRefusal(latest.refused, target, clockTime(), next);
+      if (latest.refused.some((entry) => entry.number === next)) latest.refused_count = next; // only reset clears it
+    });
     const heading = `Not created: ${creation.kind}\n${lines}`;
     const openSection = items.length ? `Open work:\n${items.map((item) => `  - ${item.line}`).join('\n')}` : '';
     const unreadSection = unread

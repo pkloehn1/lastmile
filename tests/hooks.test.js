@@ -469,6 +469,80 @@ test('a directory change counts after its list only in the same shell and uncond
   }
 });
 
+test('a repository or source branch that may be another flag’s value is refused, never read as the target', () => {
+  setGh(OPEN_PULL_REQUEST);
+  for (const commandText of ['gh issue develop 5 --name -Rother/r', 'gh issue develop 5 --name "-R other/r"', 'gh issue develop 5 --base -Rx',
+    'gh issue develop 5 --name -R other/r', 'gh pr create -t -Hfeat/open', 'gh pr create --title -H feat/open']) {
+    assert.equal(judged(commandText).decision, 'deny-ambiguous', commandText);
+  }
+  const gitlab = makeRepo('value-gitlab');
+  gitIn(gitlab, 'remote', 'set-url', 'origin', 'git@gitlab.example.invalid:group/value-gitlab.git');
+  setGlab([{ iid: 4, source_branch: 'feat/open', title: 'X' }]);
+  for (const commandText of ['glab mr create -t -sfeat/open', 'glab mr create --title -s feat/open']) {
+    assert.equal(judged(commandText, gitlab).decision, 'deny-ambiguous', commandText);
+  }
+  setGlab([]);
+  for (const commandText of ['gh pr create --draft -R homelab/other', 'gh pr create --fill -R homelab/other', 'gh pr create -Rhomelab/other --fill']) {
+    assert.equal(judged(commandText).target, 'github:github.com/homelab/other', commandText);
+  }
+});
+
+test('command and builtin cd move a command; env -C, env --chdir, sudo -D and sudo --chdir are unresolved', () => {
+  setGh({ byDirectory: { 'busy repo': OPEN_PULL_REQUEST } });
+  for (const commandText of [`command cd "${busy}"; git switch -c x`, `builtin cd "${busy}"; git switch -c x`, `command pushd "${busy}" && git switch -c x`]) {
+    assert.equal(judged(commandText).target, 'github:github.com/lastmile-test/busy-repo', commandText);
+  }
+  for (const commandText of [`env -C "${busy}" git switch -c x`, `env --chdir="${busy}" git switch -c x`, `env --chdir "${busy}" gh pr create --fill`,
+    `sudo -D "${busy}" git switch -c x`, `sudo --chdir="${busy}" git switch -c x`]) {
+    assert.equal(judged(commandText).decision, 'deny-unresolved', commandText);
+  }
+});
+
+test('GH_REPO, GH_HOST, GIT_DIR or GIT_WORK_TREE set by a command refuses every later creation in it, naming the variable', () => {
+  setGh([]);
+  for (const [toolName, commandText, variable] of [['Bash', 'export GH_REPO=lastmile-test/busy-repo; gh issue develop 5', 'GH_REPO'],
+    ['Bash', `export GIT_DIR="${busy}/.git"; git switch -c x`, 'GIT_DIR'], ['Bash', 'declare -x GH_REPO=o/r; gh issue develop 5', 'GH_REPO'],
+    ['Bash', 'export GH_HOST=other.example.invalid && gh pr create --fill', 'GH_HOST'], ['Bash', 'GIT_WORK_TREE=/tmp/w; git switch -c x', 'GIT_WORK_TREE'],
+    ['Bash', 'cmd /c "set GH_REPO=o/r&& gh issue develop 5"', 'GH_REPO'], ['PowerShell', `$env:GIT_DIR = "${busy}/.git"; git switch -c x`, 'GIT_DIR'],
+    ['PowerShell', '$env:GH_REPO = "o/r"; gh issue develop 5', 'GH_REPO'], ['PowerShell', '$env:GH_REPO= "o/r"; gh issue develop 5', 'GH_REPO']]) {
+    const entry = judged(commandText, quiet, toolName);
+    assert.equal(entry.decision, 'deny-unresolved', `${toolName}: ${commandText}`);
+    assert.ok(entry.reason.includes(variable), `${commandText} names ${variable}:\n${entry.reason}`);
+  }
+  assert.equal(gateOn('export PAGER=cat; git switch -c x', quiet), 'silent', 'another variable changes nothing');
+});
+
+test('a substitution is not judged in a directory the command changes to after it; a cd to a file is unresolved', () => {
+  setGh({ byDirectory: { 'busy repo': OPEN_PULL_REQUEST } });
+  assert.equal(judged(`echo "$(git switch -c x)"; cd "${quiet}"`, busy).decision, 'deny-unresolved');
+  assert.equal(judged('echo "$(git switch -c x)"', busy).target, 'github:github.com/lastmile-test/busy-repo');
+  assert.equal(judged(`cd "${quiet}/README.md"; git switch -c x`, busy).decision, 'deny-unresolved');
+  assert.equal(judged(`git -C "${quiet}/README.md" switch -c x`, busy).decision, 'deny-unresolved');
+});
+
+test('&> and &>> are redirections, not a background &', () => {
+  setGh({ byDirectory: { 'busy repo': OPEN_PULL_REQUEST } });
+  for (const commandText of [`cd "${quiet}" &>/dev/null && git switch -c x`, `cd "${quiet}" &> /dev/null; git switch -c x`,
+    `cd "${quiet}" &>>/dev/null; git switch -c x`]) {
+    assert.equal(gateOn(commandText, busy), 'silent', commandText);
+  }
+});
+
+test('a refusal number is never given twice in a session, until reset', () => {
+  const [first, second, third] = ['count-a', 'count-b', 'count-c'].map(makeRepo);
+  setGh(OPEN_PULL_REQUEST);
+  const status = () => lastmile.prompt({ session_id: 'count', prompt: 'lastmile status', cwd: first }).reason;
+  gateOn('git switch -c x', first, 'Bash', { session_id: 'count' });
+  gateOn('git switch -c x', second, 'Bash', { session_id: 'count' });
+  lastmile.prompt({ session_id: 'count', prompt: 'lastmile split ok 2', cwd: first });
+  assert.equal(gateOn('git switch -c x', second, 'Bash', { session_id: 'count' }), 'silent');
+  gateOn('git switch -c x', third, 'Bash', { session_id: 'count' });
+  assert.match(status(), /^3\. Repository: lastmile-test\/count-c/m, 'number 2 was used and is not given again');
+  lastmile.prompt({ session_id: 'count', prompt: 'lastmile reset', cwd: first });
+  gateOn('git switch -c x', third, 'Bash', { session_id: 'count' });
+  assert.match(status(), /^1\. Repository: lastmile-test\/count-c/m, 'reset starts the count again');
+});
+
 test('a GitLab name with no host takes the host of the GitLab checkout it runs in; a ? key never matches a known host', () => {
   setGh([]);
   setGlab([{ iid: 9, source_branch: 'feat/there', title: 'Open there' }]);

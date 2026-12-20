@@ -187,7 +187,8 @@ target is worked out this way:
 - **Host:** `github.com` for GitHub. For a named GitLab project, the host the
   name carries (a URL); else the host of the GitLab checkout the command runs
   in, which is where `glab` reads it; else `?`, shown as "host unknown", which
-  matches only itself.
+  matches only itself. A GitLab MCP tool's project is taken to be on that
+  checkout's host too.
 - **Branch:** the pull request's source (`gh pr create --head` or `-H`,
   `glab mr create --source-branch` or `-s`, MCP `head` or `source_branch`);
   else the current branch of a checkout of the target. The tip is shown when
@@ -270,12 +271,15 @@ The gate reads command structure, not text. Its tokenizer understands:
 - `git -C`, `cd x &&`, wrappers such as `sudo` and `xargs`, and `bash -c` style payloads.
 
 A creation is judged in the repository its command runs in. `cd`, `pushd`,
-`Set-Location` and `git -C` move it, in order and relative to the session's
-directory, and Git Bash drive paths such as `/c/work/shop` count as
-`C:\work\shop`. A directory change the gate cannot resolve is refused, with no
-override, and the model is told to name the directory literally: an unset
-variable, a command substitution, `cd -`, `popd`, a bare `cd`, or a directory
-that does not exist. An absolute path after it resolves the command again.
+`Set-Location` and `git -C` move it, also behind `command` or `builtin`, in
+order and relative to the session's directory, and Git Bash drive paths such
+as `/c/work/shop` count as `C:\work\shop`. A directory change the gate cannot
+resolve is refused, with no override, and the model is told to name the
+directory literally: an unset variable, a command substitution, `cd -`,
+`popd`, a bare `cd`, a path that is not a directory, or `env -C`, `env
+--chdir`, `sudo -D` or `sudo --chdir`. An absolute path after it resolves the
+command again. A `"$(…)"` substitution in a command that changes directory
+anywhere is refused too, since the gate does not track where it stands.
 
 A directory change moves the commands joined to it by `&&`, as in
 `cd D && git switch -c x` or `git fetch && cd D && gh pr create`. It moves the
@@ -283,7 +287,10 @@ commands after its `;` or line end only when it runs for certain, in the same
 shell: first in its list, not piped, not run in the background with `&`, and
 after no group, substitution or compound command (`( )`, `{ }`, backticks,
 `if`, `while`, `for`, `case`). Otherwise a creation after it is refused as
-unresolved, because it may run in either directory. PowerShell is read the same
+unresolved, because it may run in either directory. So one group, substitution
+or compound command anywhere earlier in a command makes every later
+`;`-separated directory change refuse, while the `&&` form still passes.
+`&>` and `&>>` are redirections, not `&`. PowerShell is read the same
 way. Its `&&` and `||` work as in Bash. A pipeline or script block there shares
 the directory, but is refused all the same: the gate errs toward refusing.
 
@@ -296,9 +303,17 @@ no override, because the gate cannot tell which repository is meant:
 - a repository or source branch named twice with different values, since
   `gh` and `glab` take the last: `-R a/b --repo c/d`, `-H x --head y`, or
   `GH_REPO=a/b` with `-R c/d`;
+- a `-R`, `-H` or `-s` that may be another flag's value: a joined form such as
+  `-Rx` right after a flag (`--name -Rx`), an exact form right after a flag
+  that takes a value (`--title -H x`), or one holding a space
+  (`--name "-R o/r"`); `--draft -R o/r` and `--fill -R o/r` pass;
+- `GH_REPO`, `GH_HOST`, `GIT_DIR` or `GIT_WORK_TREE` set by the command for
+  what follows (`export`, `declare -x`, cmd's `set`, a bare assignment, or
+  PowerShell's `$env:NAME = …` in any spacing): every later creation in that
+  command is refused, naming the variable;
 - a GitLab `project_id` and a GitHub `owner` and `repo` in one call;
-- `--git-dir`, `--work-tree`, `GIT_DIR=` or `GIT_WORK_TREE=`, which move git
-  off any checkout the gate can judge;
+- `--git-dir`, `--work-tree`, or a `GIT_DIR=`, `GIT_WORK_TREE=` or `GH_HOST=`
+  prefix, which move git or `gh` off any checkout the gate can judge;
 - a GraphQL `createPullRequest` or `createRef`, which names its repository by
   an ID; the model is told to use `gh pr create` or the REST endpoint.
 
@@ -614,12 +629,15 @@ Ways round that remain, so you can watch for them:
   has host `?`. It is read on `glab`'s default host, and a project with the
   same path there answers for it. Its key differs from the same project's key
   on a known host, so an approval for one does not cover the other.
-- **`GH_REPO`, `GIT_DIR` or `GIT_WORK_TREE` set other than as a prefix** is not
-  read: by `export`, in PowerShell with spaces around the `=`
-  (`$env:GH_REPO = 'o/r'`), or in the environment Claude Code started with.
-  `gh` then reads that repository while the gate judges the working directory's.
-- **A joined short flag can misread a value** that starts with the flag, such
-  as a title `-Hello` read as the head branch `ello`. That only refuses more.
+- **A GitLab MCP server pointed at another GitLab host** is not seen: its
+  project is taken to be on the host of the GitLab checkout the session is in,
+  so it shares that host's keys.
+- **`GH_REPO`, `GH_HOST`, `GIT_DIR` or `GIT_WORK_TREE` in the environment
+  Claude Code started with** is not read. `gh` then reads that repository while
+  the gate judges the working directory's.
+- **A flag that takes a value and is missing from the gate's list** lets the
+  `-R`, `-H` or `-s` after it be read as a flag, though `gh` or `glab` reads it
+  as that flag's value.
 - **A GitLab on a dotless host,** such as `localhost`, is read with `gh`, which
   fails there with the same result, unless the creation names its project.
 - **A repository with no origin, or a local-path origin,** makes no forge call,
