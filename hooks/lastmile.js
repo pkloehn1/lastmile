@@ -657,30 +657,30 @@ function creationsOf(stage) {
     const branchName = position < words.length ? createdBranch(words[position].toLowerCase(), words.slice(position + 1)) : '';
     return branchName ? [{ kind: 'branch', directory, unresolved: elsewhere || unresolved, repoSlug: '', forge: '', branchName, sourceBranch: '' }] : [];
   }
-  const valueFlags = VALUE_FLAGS[name] || new Set();
+  const valueFlags = VALUE_FLAGS.get(name) || new Set();
   const repositoryFlags = flagValues(words, '-R', '--repo', valueFlags);
   const repository = oneValue([...repositoryFlags, name === 'gh' ? stage.environment.GH_REPO : '']);
   const plainWords = words.slice(1).filter((word) => !word.startsWith('-')).map((word) => word.toLowerCase());
   const leading = plainWords.slice(0, 2).join(' ');
-  const at = { directory: stage.directory, unresolved: elsewhere || stage.unresolved, repoSlug: repository.value, branchName: '?',
+  const place = { directory: stage.directory, unresolved: elsewhere || stage.unresolved, repoSlug: repository.value, branchName: '?',
     sourceBranch: '', ambiguous: (repositoryFlags.doubt && `its repository may be another flag's value: ${repositoryFlags.doubt}`)
       || (repository.twice && `its repository is named more than once: ${repository.twice}`) };
   const withSource = (flags, toBranch = (value) => value) => {
     const named = oneValue(flags.map(toBranch));
     const why = (flags.doubt && `its source branch may be another flag's value: ${flags.doubt}`)
       || (named.twice && `its source branch is named more than once: ${named.twice}`);
-    return why && !at.ambiguous ? { ambiguous: why } : { sourceBranch: named.value };
+    return why && !place.ambiguous ? { ambiguous: why } : { sourceBranch: named.value };
   };
   // An issue is never gated: it is the record work starts from, and the branch is where new work starts.
   if (name === 'glab' && leading === 'mr create') {
-    return [{ ...at, kind: 'pull request', forge: at.repoSlug ? 'gitlab' : '', ...withSource(flagValues(words, '-s', '--source-branch', valueFlags)) }];
+    return [{ ...place, kind: 'pull request', forge: place.repoSlug ? 'gitlab' : '', ...withSource(flagValues(words, '-s', '--source-branch', valueFlags)) }];
   }
   if (name !== 'gh') return [];
-  const forge = at.repoSlug ? 'github' : '';
+  const forge = place.repoSlug ? 'github' : '';
   if (leading === 'pr create') { // head may be owner:branch
-    return [{ ...at, kind: 'pull request', forge, ...withSource(flagValues(words, '-H', '--head', valueFlags), (head) => head.split(':').pop()) }];
+    return [{ ...place, kind: 'pull request', forge, ...withSource(flagValues(words, '-H', '--head', valueFlags), (head) => head.split(':').pop()) }];
   }
-  if (leading === 'issue develop') return [{ ...at, kind: 'branch', forge }];
+  if (leading === 'issue develop') return [{ ...place, kind: 'branch', forge }];
   if (plainWords[0] === 'api') {
     const joined = words.join(' ');
     const methodGiven = /(?:-X|--method)[\s=]*(\w+)/i.exec(joined);
@@ -689,12 +689,12 @@ function creationsOf(stage) {
     if (posts && endpoint) {
       const kind = endpoint[2] === 'pulls' ? 'pull request' : 'branch';
       // `{owner}/{repo}` is gh's placeholder for the working directory's repository, or GH_REPO's; a literal name is the target.
-      if (endpoint[1].includes('{')) return [{ ...at, kind, forge }];
-      return [{ ...at, kind, forge: 'github', repoSlug: endpoint[1], ambiguous: '' }];
+      if (endpoint[1].includes('{')) return [{ ...place, kind, forge }];
+      return [{ ...place, kind, forge: 'github', repoSlug: endpoint[1], ambiguous: '' }];
     }
     const mutation = /\bgraphql\b/.test(joined) && /\bcreate(PullRequest|Ref)\b/.exec(joined);
     if (mutation) {
-      return [{ ...at, kind: mutation[1] === 'PullRequest' ? 'pull request' : 'branch', forge,
+      return [{ ...place, kind: mutation[1] === 'PullRequest' ? 'pull request' : 'branch', forge,
         unreadable: `a GraphQL create${mutation[1]} names its repository by an ID lastmile cannot read` }];
     }
   }
@@ -703,13 +703,13 @@ function creationsOf(stage) {
 
 // shortcut: the value-taking flags of gh pr create and gh issue develop, and of glab mr create, from memory of their
 // documented flags; a flag after a value-taking flag missing here is still read as a flag, so add any seen misread.
-const VALUE_FLAGS = {
-  gh: new Set(['-t', '--title', '-b', '--body', '-F', '--body-file', '-B', '--base', '-a', '--assignee', '-l', '--label', '-m',
+const VALUE_FLAGS = new Map([
+  ['gh', new Set(['-t', '--title', '-b', '--body', '-F', '--body-file', '-B', '--base', '-a', '--assignee', '-l', '--label', '-m',
     '--milestone', '-r', '--reviewer', '-T', '--template', '-p', '--project', '--recover', '-n', '--name', '--branch-repo', '-R', '--repo',
-    '-H', '--head']),
-  glab: new Set(['-t', '--title', '-d', '--description', '-b', '--target-branch', '-a', '--assignee', '-l', '--label', '-m', '--milestone',
-    '--reviewer', '-i', '--issue', '--target-project', '--related-issue', '--recover', '-R', '--repo', '-s', '--source-branch']),
-};
+    '-H', '--head'])],
+  ['glab', new Set(['-t', '--title', '-d', '--description', '-b', '--target-branch', '-a', '--assignee', '-l', '--label', '-m', '--milestone',
+    '--reviewer', '-i', '--issue', '--target-project', '--related-issue', '--recover', '-R', '--repo', '-s', '--source-branch'])],
+]);
 
 // Every value a flag is given, as `-R v`, `-Rv`, `-R=v`, `--repo v` or `--repo=v`. `doubt` is set to a word that may be
 // another flag's value or hide the flag: a joined form after a flag word, an exact or `=` form after a value-taking
