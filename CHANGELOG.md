@@ -4,6 +4,20 @@ All notable changes to this plugin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org).
 
+## [0.3.2](https://github.com/pkloehn1/lastmile/compare/v0.3.1...v0.3.2) (2026-12-20)
+
+
+### Bug Fixes
+
+* **hooks:** identify a creation's target one way and approve it from a list ([b9135cf](https://github.com/pkloehn1/lastmile/commit/b9135cf13dccd53776bc49f147412eecde13897e))
+* **hooks:** ignore owner and repo on a merge request tool ([b64a4f2](https://github.com/pkloehn1/lastmile/commit/b64a4f23c143924e99aae269cfbda9c4f190baf6))
+* **hooks:** judge a creation in the repository it targets and stop gating issues ([63cee7e](https://github.com/pkloehn1/lastmile/commit/63cee7ed019282d2af33d089a3f3f124981b6c5f))
+* **hooks:** judge and approve a creation by the repository and branch it targets ([8153b82](https://github.com/pkloehn1/lastmile/commit/8153b82e01f3cd404f92a3896cc708ff15f89fdc))
+* **hooks:** read a variable given through env and refuse a clustered repository flag ([0157867](https://github.com/pkloehn1/lastmile/commit/0157867f7591a5d69e2e1f348638120ce94a36bc))
+* **hooks:** refuse a creation that names its repository two ways ([72bdd85](https://github.com/pkloehn1/lastmile/commit/72bdd8510aaa8b7b2dbf33dc874ebe9ae2982cc8))
+* **hooks:** refuse a creation whose repository the gate cannot read for certain ([aa457c0](https://github.com/pkloehn1/lastmile/commit/aa457c087103bfbb61f01138992e04b745fe3a8e))
+* **hooks:** refuse a flag, variable or directory option the gate may be misreading ([2df8bf6](https://github.com/pkloehn1/lastmile/commit/2df8bf655bbe938279ce5a8b1119e576bc560910))
+
 ## [0.3.1](https://github.com/pkloehn1/lastmile/compare/v0.3.0...v0.3.1) (2026-12-13)
 
 
