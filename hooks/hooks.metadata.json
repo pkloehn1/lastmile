@@ -1,6 +1,6 @@
 {
   "entries": [
-    { "id": "gate", "events": ["PreToolUse"], "description": "Denies a new branch, issue or pull request beside open work; answers the model's control form; refuses the model the user-only slash commands" },
+    { "id": "gate", "events": ["PreToolUse"], "description": "Denies a new branch or pull request beside open work in the repository it targets; answers the model's control form; refuses the model the user-only slash commands" },
     { "id": "record", "events": ["PostToolUse"], "description": "Records each successful, unmasked run of a .lastmile.json command against the working tree, stores a repository's local branches at the session's first shell call there, and applies a control action the gate answered" },
     { "id": "stop", "events": ["Stop"], "description": "Blocks a main-session turn once when the tree changed and the .lastmile.json commands have not run since" },
     { "id": "session", "events": ["SessionStart"], "description": "Injects the skill's core, proposes /lastmile:init where there is no .lastmile.json, and stores the starting repository's local branches" },

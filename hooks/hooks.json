@@ -1,9 +1,9 @@
 {
-  "description": "lastmile: no new branch, issue or pull request beside open work; no end of a main-session turn whose changes the .lastmile.json commands have not run against; the skill's core at session start and in every subagent",
+  "description": "lastmile: no new branch or pull request beside open work in the repository it targets; no end of a main-session turn whose changes the .lastmile.json commands have not run against; the skill's core at session start and in every subagent",
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "^(Bash|PowerShell|Skill|mcp__.+__(create_issue|issue_write|create_branch|create_pull_request\\w*|create_merge_request))$",
+        "matcher": "^(Bash|PowerShell|Skill|mcp__.+__(create_branch|create_pull_request\\w*|create_merge_request))$",
         "hooks": [
           {
             "type": "command",
