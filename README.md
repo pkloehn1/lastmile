@@ -172,9 +172,11 @@ The decision log carries the same target as a key, such as
 `local:C:\work\project`. An approval holds for one key, compared exactly. The
 target is worked out this way:
 
-- **Repository:** the one named by `gh -R` or `glab mr create -R` (`--repo`
-  and `=` forms too), a GitLab MCP tool's `project_id`, or a GitHub MCP tool's
-  `owner` and `repo`; else the `origin` of the directory the command runs in.
+- **Repository:** the one named by `gh -R` or `glab mr create -R` (`-Rx`,
+  `--repo` and `=` forms too), a `GH_REPO=` prefix on `gh`, the
+  `repos/<owner>/<repo>/` path of a `gh api` call, a GitLab MCP tool's
+  `project_id`, or a GitHub MCP tool's `owner` and `repo`; else the `origin` of
+  the directory the command runs in.
   `gh -R` takes `OWNER/REPO`, `HOST/OWNER/REPO` or a URL. For `glab` a plain
   path is always the project path, subgroups included, never a host.
 - **Forge:** GitLab for a GitLab tool or `glab -R`, GitHub for a GitHub tool or
@@ -183,8 +185,9 @@ target is worked out this way:
   `github.com`, its subdomains and a dotless host are GitHub; no origin, or a
   local-path origin, is `local`.
 - **Host:** `github.com` for GitHub. For a named GitLab project, the host the
-  name carries (a URL); else the working directory's, when its `origin` is the
-  same project; else `?`, shown as "host unknown", which matches only itself.
+  name carries (a URL); else the host of the GitLab checkout the command runs
+  in, which is where `glab` reads it; else `?`, shown as "host unknown", which
+  matches only itself.
 - **Branch:** the pull request's source (`gh pr create --head` or `-H`,
   `glab mr create --source-branch` or `-s`, MCP `head` or `source_branch`);
   else the current branch of a checkout of the target. The tip is shown when
@@ -274,12 +277,30 @@ override, and the model is told to name the directory literally: an unset
 variable, a command substitution, `cd -`, `popd`, a bare `cd`, or a directory
 that does not exist. An absolute path after it resolves the command again.
 
+A directory change moves the commands joined to it by `&&`, as in
+`cd D && git switch -c x` or `git fetch && cd D && gh pr create`. It moves the
+commands after its `;` or line end only when it runs for certain, in the same
+shell: first in its list, not piped, not run in the background with `&`, and
+after no group, substitution or compound command (`( )`, `{ }`, backticks,
+`if`, `while`, `for`, `case`). Otherwise a creation after it is refused as
+unresolved, because it may run in either directory. PowerShell is read the same
+way. Its `&&` and `||` work as in Bash. A pipeline or script block there shares
+the directory, but is refused all the same: the gate errs toward refusing.
+
 A creation that names its repository is judged against that repository (see
 the target, above). Its open pull or merge requests are read there. The working
 directory's unpushed commits count only when the working directory is a
-checkout of the same target: same forge, host and path. A call that names a
-GitLab `project_id` and a GitHub `owner` and `repo` together is refused with no
-override.
+checkout of the same target: same forge, host and path. These are refused with
+no override, because the gate cannot tell which repository is meant:
+
+- a repository or source branch named twice with different values, since
+  `gh` and `glab` take the last: `-R a/b --repo c/d`, `-H x --head y`, or
+  `GH_REPO=a/b` with `-R c/d`;
+- a GitLab `project_id` and a GitHub `owner` and `repo` in one call;
+- `--git-dir`, `--work-tree`, `GIT_DIR=` or `GIT_WORK_TREE=`, which move git
+  off any checkout the gate can judge;
+- a GraphQL `createPullRequest` or `createRef`, which names its repository by
+  an ID; the model is told to use `gh pr create` or the REST endpoint.
 
 So a `grep`, `echo`, commit message or here-document that mentions
 `git switch -c` creates nothing, and passes.
@@ -485,7 +506,7 @@ harmless:
 | Phrase | Does |
 |---|---|
 | `lastmile status` | Shows each repository's verify state and what has not run since the last change, a split approval that has not expired, the numbered list of targets refused this session, and where the decision log is |
-| `lastmile split ok [n]` | Approves one new branch or pull request, within the next turn, in a target refused this session. With one refused target, that one. With several and no number, nothing: it shows the numbered list, most recent first, and `lastmile split ok <n>` picks one. With none, nothing: nothing has been refused. The answer names the target in full, so a list that moved since you read it shows. An approval not used by then expires, and a new `lastmile split ok` grants a new one. A repeat while one waits, or within a minute of the approval once it is used, grants nothing more. Typed `lastmile` phrases do not count as turns |
+| `lastmile split ok [n]` | Approves one new branch or pull request, within the next turn, in a target refused this session. With one refused target, that one. With several and no number, nothing: it shows the numbered list, in the order first refused, and `lastmile split ok <n>` picks one. A target refused again keeps its number, so a number names one target until that target is let through. With none, nothing: nothing has been refused. The answer names the target in full. An approval not used by then expires, and a new `lastmile split ok` grants a new one. A repeat while one waits, or within a minute of the approval once it is used, grants nothing more. Typed `lastmile` phrases do not count as turns |
 | `lastmile init` | Shows the `.lastmile.json` it would write, and where (above) |
 | `lastmile init confirm` | Writes the file that `lastmile init` showed |
 | `lastmile off` | Switches every lastmile hook off for this session (the prompt and expand hooks still read your commands, and the gate still answers `control on`) |
@@ -589,15 +610,16 @@ Ways round that remain, so you can watch for them:
   against it, even when it names another project. Its key is
   `gitlab:?/<id>`, so an approval for it does not cover the same project named
   by its path.
-- **A GitLab project named by its path alone, from a working directory that is
-  not a checkout of it,** has host `?`. It is read on the host `glab` takes
-  from the working directory, else its default, and a project with the same
-  path there answers for it. Its key differs from the same project's key in
-  its own checkout, so an approval for one does not cover the other.
-- **A joined short flag** such as `-Rowner/name` or `-Hbranch` is not read:
-  the repository then comes from `origin`, and the branch from the checkout.
-- **A `gh api` call** is judged in the working directory's repository, or the
-  one `--repo` names, not the repository in its URL.
+- **A GitLab project named by its path alone, outside any GitLab checkout,**
+  has host `?`. It is read on `glab`'s default host, and a project with the
+  same path there answers for it. Its key differs from the same project's key
+  on a known host, so an approval for one does not cover the other.
+- **`GH_REPO`, `GIT_DIR` or `GIT_WORK_TREE` set other than as a prefix** is not
+  read: by `export`, in PowerShell with spaces around the `=`
+  (`$env:GH_REPO = 'o/r'`), or in the environment Claude Code started with.
+  `gh` then reads that repository while the gate judges the working directory's.
+- **A joined short flag can misread a value** that starts with the flag, such
+  as a title `-Hello` read as the head branch `ello`. That only refuses more.
 - **A GitLab on a dotless host,** such as `localhost`, is read with `gh`, which
   fails there with the same result, unless the creation names its project.
 - **A repository with no origin, or a local-path origin,** makes no forge call,

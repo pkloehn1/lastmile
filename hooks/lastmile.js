@@ -479,13 +479,21 @@ function movedTo(operand, typed, directory, unresolved) {
   return { directory: pathTools.resolve(directory, target), unresolved: '' };
 }
 
+const LIST_GOES_ON = new Set(['&&', '||', '|']);
+const OPENS_GROUP = /^(?:if|then|else|elif|do|while|until|for|case|select|\{|\}|!)$/;
+
 // Simple commands with their directory, the separators around them and their environment prefix.
+// A directory change moves the stages after its and-or list only when nothing can skip it or run it apart: it starts
+// its list, is neither piped nor in the background, and no group, substitution or compound command opened before it.
+// Otherwise only the stages joined to it by && run where it moved; every other stage after it is unresolved.
 function splitStages(commandText, workingDir, powershell, depth = 0, unresolvedDir = '') {
   const stages = [];
   let current = [];
   let before = '';
-  let directory = workingDir;
-  let unresolved = unresolvedDir;
+  let settled = { directory: workingDir, unresolved: unresolvedDir };
+  let chained = null; // where a directory change leaves the stages joined to it by &&
+  let moved = null; // the current and-or list's directory change: as typed, and where the stages after the list run
+  let grouped = false;
   let environment = {};
   const tokenized = tokenize(commandText, powershell);
   const tokens = [...tokenized, { separator: '' }];
@@ -494,7 +502,9 @@ function splitStages(commandText, workingDir, powershell, depth = 0, unresolvedD
       current.push(token.word);
       continue;
     }
+    const after = token.separator;
     let words = current;
+    if (words.length && !powershell && OPENS_GROUP.test(words[0])) grouped = true;
     while (words.length && !powershell && RESERVED_WORDS.has(words[0])) words = words.slice(1);
     while (words.length && /^(?:\$env:)?[A-Za-z_]\w*=/i.test(words[0])) {
       const assignment = words.shift();
@@ -507,24 +517,39 @@ function splitStages(commandText, workingDir, powershell, depth = 0, unresolvedD
     }
     if (words.length) {
       const name = programName(words[0]);
+      const onChain = Boolean(chained) && before === '&&';
+      let { directory, unresolved } = onChain ? chained : moved ? { directory: settled.directory, unresolved: moved.typed } : settled;
       if (CHANGE_DIR.has(name)) {
         const operand = name.startsWith('pop') ? undefined : words.slice(1).find((word) => !/^-./.test(word)); // options skipped; a lone `-` is kept
-        ({ directory, unresolved } = movedTo(operand, words.join(' '), directory, unresolved));
-      } else if (SHELLS.has(name) && depth < 3) {
-        const flagAt = words.findIndex((word, index) => index > 0 && /^(?:-[a-z]*c[a-z]*|-command|\/c)$/i.test(word));
-        if (flagAt > 0 && words[flagAt + 1] !== undefined) {
-          stages.push(...splitStages(words[flagAt + 1], directory, name === 'pwsh' || name === 'powershell', depth + 1, unresolved));
+        const typed = words.join(' ');
+        ({ directory, unresolved } = movedTo(operand, typed, directory, unresolved));
+        const settles = !grouped && !LIST_GOES_ON.has(before) && after !== '|' && after !== '&';
+        moved = { typed, leaves: settles ? { directory, unresolved } : { directory: settled.directory, unresolved: typed } };
+        chained = after === '&&' ? { directory, unresolved } : null;
+      } else {
+        if (SHELLS.has(name) && depth < 3) {
+          const flagAt = words.findIndex((word, index) => index > 0 && /^(?:-[a-z]*c[a-z]*|-command|\/c)$/i.test(word));
+          if (flagAt > 0 && words[flagAt + 1] !== undefined) {
+            stages.push(...splitStages(words[flagAt + 1], directory, name === 'pwsh' || name === 'powershell', depth + 1, unresolved));
+          }
         }
+        chained = after === '&&' && onChain ? chained : null;
       }
-      stages.push({ words, directory, unresolved, before, after: token.separator, environment: { ...environment }, nested: depth > 0 });
+      stages.push({ words, directory, unresolved, before, after, environment: { ...environment }, nested: depth > 0 });
       if (!powershell) environment = {}; // a bash prefix applies to one command; PowerShell's $env: lasts
     }
+    if (after && '(){}`'.includes(after)) grouped = true;
+    if (!LIST_GOES_ON.has(after) && after !== '(' && after !== '{') { // the and-or list ends; `&` runs all of it apart
+      if (moved) settled = after === '&' ? { directory: settled.directory, unresolved: moved.typed } : moved.leaves;
+      moved = null;
+      chained = null;
+    }
     current = [];
-    before = token.separator;
+    before = after;
   }
   for (const substitution of depth < 3 ? tokenized.substitutions : []) {
     try {
-      stages.push(...splitStages(substitution, directory, powershell, depth + 1, unresolved));
+      stages.push(...splitStages(substitution, settled.directory, powershell, depth + 1, settled.unresolved));
     } catch (error) {
       if (!(error instanceof ParseFailure)) throw error; // an unreadable substitution hides nothing around it
     }
@@ -579,57 +604,79 @@ function creationsIn(stage) {
 function creationsOf(stage) {
   const words = stage.words;
   const name = programName(words[0]);
+  // GIT_DIR, GIT_WORK_TREE, --git-dir and --work-tree move git, and gh and glab through it, off any checkout to judge.
+  const gitEnvironment = ['GIT_DIR', 'GIT_WORK_TREE'].find((variable) => variable in stage.environment);
+  let elsewhere = gitEnvironment ? `${gitEnvironment}=${stage.environment[gitEnvironment]}` : '';
   if (name === 'git') {
     let { directory, unresolved } = stage;
     let position = 1;
     while (position < words.length && words[position].startsWith('-')) {
+      if (/^--(?:git-dir|work-tree)=/.test(words[position])) elsewhere = `git ${words[position]}`;
       if (['-C', '-c', '--git-dir', '--work-tree'].includes(words[position]) && position + 1 < words.length) {
         if (words[position] === '-C') {
           ({ directory, unresolved } = movedTo(words[position + 1], `git -C ${words[position + 1]}`, directory, unresolved));
-        }
+        } else if (words[position] !== '-c') elsewhere = `git ${words[position]} ${words[position + 1]}`;
         position += 1;
       }
       position += 1;
     }
     const branchName = position < words.length ? createdBranch(words[position].toLowerCase(), words.slice(position + 1)) : '';
-    return branchName ? [{ kind: 'branch', directory, unresolved, repoSlug: '', forge: '', branchName, sourceBranch: '' }] : [];
+    return branchName ? [{ kind: 'branch', directory, unresolved: elsewhere || unresolved, repoSlug: '', forge: '', branchName, sourceBranch: '' }] : [];
   }
-  const repoSlug = flagValue(words, '-R', '--repo');
+  const repository = oneValue([...flagValues(words, '-R', '--repo'), name === 'gh' ? stage.environment.GH_REPO : '']);
   const plainWords = words.slice(1).filter((word) => !word.startsWith('-')).map((word) => word.toLowerCase());
   const leading = plainWords.slice(0, 2).join(' ');
-  const at = { directory: stage.directory, unresolved: stage.unresolved, repoSlug, branchName: '?', sourceBranch: '' };
+  const at = { directory: stage.directory, unresolved: elsewhere || stage.unresolved, repoSlug: repository.value, branchName: '?',
+    sourceBranch: '', ambiguous: repository.twice && `its repository is named more than once: ${repository.twice}` };
+  const withSource = (named) => (named.twice && !at.ambiguous ? { ambiguous: `its source branch is named more than once: ${named.twice}` }
+    : { sourceBranch: named.value });
   // An issue is never gated: it is the record work starts from, and the branch is where new work starts.
   if (name === 'glab' && leading === 'mr create') {
-    return [{ ...at, kind: 'pull request', forge: repoSlug ? 'gitlab' : '', sourceBranch: flagValue(words, '-s', '--source-branch') }];
+    return [{ ...at, kind: 'pull request', forge: at.repoSlug ? 'gitlab' : '', ...withSource(oneValue(flagValues(words, '-s', '--source-branch'))) }];
   }
   if (name !== 'gh') return [];
-  const forge = repoSlug ? 'github' : '';
-  if (leading === 'pr create') {
-    return [{ ...at, kind: 'pull request', forge, sourceBranch: flagValue(words, '-H', '--head').split(':').pop() }]; // head may be owner:branch
+  const forge = at.repoSlug ? 'github' : '';
+  if (leading === 'pr create') { // head may be owner:branch
+    return [{ ...at, kind: 'pull request', forge, ...withSource(oneValue(flagValues(words, '-H', '--head').map((head) => head.split(':').pop()))) }];
   }
   if (leading === 'issue develop') return [{ ...at, kind: 'branch', forge }];
   if (plainWords[0] === 'api') {
     const joined = words.join(' ');
     const methodGiven = /(?:-X|--method)[\s=]*(\w+)/i.exec(joined);
     const posts = methodGiven ? methodGiven[1].toUpperCase() === 'POST' : /\s(?:-f|-F|--field|--raw-field|--input)[\s=]/.test(joined);
-    const endpoint = /repos\/[^/\s]+\/[^/\s?]+\/(pulls|git\/refs)\/?(?:\s|$|\?)/.exec(joined);
-    if (posts && endpoint) return [{ ...at, kind: endpoint[1] === 'pulls' ? 'pull request' : 'branch', forge }];
+    const endpoint = /repos\/([^/\s]+\/[^/\s?]+)\/(pulls|git\/refs)\/?(?:\s|$|\?)/.exec(joined);
+    if (posts && endpoint) {
+      const kind = endpoint[2] === 'pulls' ? 'pull request' : 'branch';
+      // `{owner}/{repo}` is gh's placeholder for the working directory's repository, or GH_REPO's; a literal name is the target.
+      if (endpoint[1].includes('{')) return [{ ...at, kind, forge }];
+      return [{ ...at, kind, forge: 'github', repoSlug: endpoint[1], ambiguous: '' }];
+    }
     const mutation = /\bgraphql\b/.test(joined) && /\bcreate(PullRequest|Ref)\b/.exec(joined);
-    if (mutation) return [{ ...at, kind: mutation[1] === 'PullRequest' ? 'pull request' : 'branch', forge }];
+    if (mutation) {
+      return [{ ...at, kind: mutation[1] === 'PullRequest' ? 'pull request' : 'branch', forge,
+        unreadable: `a GraphQL create${mutation[1]} names its repository by an ID lastmile cannot read` }];
+    }
   }
   return [];
 }
 
-// The value of a flag given as `-R v`, `-R=v`, `--repo v` or `--repo=v`; '' when absent.
-// shortcut: the joined short form `-Rv` is not read, because a title such as `-t -Hello` would be misread as one;
-// upgrade if an agent is seen sending it.
-function flagValue(words, short, long) {
+// Every value a flag is given, as `-R v`, `-Rv`, `-R=v`, `--repo v` or `--repo=v`. A joined short form may misread a
+// value that starts with the flag (a title `-Hello` read as head `ello`); that only refuses more.
+function flagValues(words, short, long) {
+  const values = [];
   for (let index = 1; index < words.length; index += 1) {
-    if (words[index] === short || words[index] === long) return words[index + 1] || '';
-    const joined = [short, long].find((flag) => words[index].startsWith(`${flag}=`));
-    if (joined) return words[index].slice(joined.length + 1);
+    const word = words[index];
+    if (word === short || word === long) values.push(words[(index += 1)] || '');
+    else if (word.startsWith(`${long}=`)) values.push(word.slice(long.length + 1));
+    else if (word.startsWith(short)) values.push(word.slice(short.length).replace(/^=/, ''));
   }
-  return '';
+  return values;
+}
+
+// The one value given, '' for none; `twice` lists them when they differ (gh and glab take the last, the gate cannot).
+function oneValue(values) {
+  const distinct = [...new Set(values.filter(Boolean))];
+  return distinct.length > 1 ? { value: '', twice: distinct.join(', ') } : { value: distinct[0] || '', twice: '' };
 }
 
 // A URL-encoded GitLab project path as a path; a stray % is kept as written.
@@ -654,10 +701,11 @@ function recognise(hookPayload) {
     const githubSlug = mcpMatch[1] !== 'create_merge_request' && toolInput.owner && toolInput.repo ? `${toolInput.owner}/${toolInput.repo}` : '';
     const repoSlug = projectId ? decodedPath(projectId) : githubSlug;
     // Both namings at once would let the one the tool ignores choose which repository is read.
-    const forge = projectId && githubSlug ? 'ambiguous' : projectId ? 'gitlab' : githubSlug ? 'github' : '';
+    const ambiguous = projectId && githubSlug ? 'the call names a GitLab project_id and a GitHub owner and repo' : '';
+    const forge = projectId ? 'gitlab' : githubSlug ? 'github' : '';
     const kind = mcpMatch[1] === 'create_branch' ? 'branch' : 'pull request';
     const sourceBranch = String(toolInput.source_branch || toolInput.head || '').split(':').pop(); // GitHub's head may be owner:branch
-    return [{ kind, directory: cwd, unresolved: '', repoSlug, forge, branchName: '?', sourceBranch, splitRequested: false }];
+    return [{ kind, directory: cwd, unresolved: '', repoSlug, forge, ambiguous, branchName: '?', sourceBranch, splitRequested: false }];
   }
   const commandText = toolName === 'Bash' || toolName === 'PowerShell' ? String(toolInput.command || '') : '';
   if (!PRECHECK_TOOL.test(commandText) || !PRECHECK_VERB.test(commandText)) return [];
@@ -745,23 +793,19 @@ function originIdentity(originUrl) {
 }
 
 // A repository named by `-R`, a GitLab project_id or GitHub's owner and repo. gh reads `HOST/OWNER/REPO`; for glab a
-// plain path is always the project path (subgroups), so its host is the origin's when origin is that project, else `?`.
+// plain path is always the project path (subgroups), on the host of the GitLab checkout it runs in, where glab reads;
+// `?` when no GitLab checkout supplies one.
 function namedIdentity(forge, name, origin) {
   let host = remoteHost(String(name).trim().toLowerCase());
   let repo = repoLocation(name);
   if (host) repo = repo.slice(host.length + 1);
   else if (forge === 'github' && repo.split('/').length === 3) [host, repo] = [repo.split('/')[0], repo.split('/').slice(1).join('/')];
   if (forge === 'github') return { forge, host: !host || readWithGh(host) ? 'github.com' : host, repo };
-  const sameProject = origin && origin.forge === 'gitlab' && origin.repo === repo;
-  return { forge, host: host || (sameProject ? origin.host : '?'), repo };
+  return { forge, host: host || (origin && origin.forge === 'gitlab' ? origin.host : '?'), repo };
 }
 
 function repositoryKey(identity) {
   return `${identity.forge}:${identity.forge === 'local' ? identity.repo : `${identity.host}/${identity.repo}`}`;
-}
-
-function branchKey(identity) {
-  return `${repositoryKey(identity)}#${identity.branch}`;
 }
 
 // The checkout a directory is in: its root, its origin's identity and its current branch; null outside a repository.
@@ -773,10 +817,12 @@ function checkoutOf(directory, timeoutMilliseconds) {
   return { ...origin, root, branch: identityGit(root, ['symbolic-ref', '-q', '--short', 'HEAD'], timeoutMilliseconds) };
 }
 
-// What a creation targets, and the checkout its command runs in (`here`, or null); { refusal } when the gate cannot
-// tell: a directory change it cannot resolve, or a repository named two ways. Never the session's directory instead.
+// What a creation targets, and the checkout its command runs in (`here`, or null); { refusal, text } when the gate
+// cannot tell: a repository or branch named two ways, one named in a form it cannot read, or a directory it cannot
+// resolve. Never the session's directory instead.
 function creationTarget(creation, cwd, toolName, timeoutMilliseconds = 3000) {
-  if (creation.forge === 'ambiguous') return { refusal: 'ambiguous' };
+  if (creation.ambiguous) return { refusal: 'ambiguous', text: creation.ambiguous };
+  if (creation.unreadable) return { refusal: 'unreadable', text: creation.unreadable };
   if (creation.unresolved) return { refusal: 'directory', text: creation.unresolved };
   const directory = gitBashDirectory(creation.directory || cwd, toolName);
   if (creation.directory !== cwd && !fileSystem.existsSync(directory)) return { refusal: 'directory', text: directory };
@@ -807,22 +853,27 @@ function targetFields(target) {
 
 const REFUSED_CAP = 9;
 
-// The targets refused this session, most recent first, one entry per repository key; entries of another shape are dropped.
+// The targets refused this session in the order first refused, one entry per repository key, each with the number it
+// was shown with; entries of another shape are dropped.
 function refusedTargets(list) {
-  return Array.isArray(list) ? list.filter((entry) => entry && typeof entry === 'object' && typeof entry.key === 'string') : [];
+  return Array.isArray(list) ? list.filter((entry) => entry && typeof entry === 'object' && typeof entry.key === 'string'
+    && Number.isInteger(entry.number)) : [];
 }
 
-// The list after refusing a creation in `target`: that target first, any older entry for its key dropped, capped.
+// The list after refusing a creation in `target`: an entry for its key is updated where it stands and keeps its
+// number, so a number once shown names one target until that entry is used; a new key is numbered next, at the end.
 function withRefusal(list, target, clock) {
   const key = repositoryKey(target);
-  const entry = { key, forge: target.forge, host: target.host, repo: target.repo, branch: target.branch, tip: target.tip,
-    directory: target.directory, clock };
-  return [entry, ...refusedTargets(list).filter((older) => older.key !== key)].slice(0, REFUSED_CAP);
+  const entries = refusedTargets(list);
+  const older = entries.find((entry) => entry.key === key);
+  const entry = { key, number: older ? older.number : Math.max(0, ...entries.map((each) => each.number)) + 1, forge: target.forge,
+    host: target.host, repo: target.repo, branch: target.branch, tip: target.tip, directory: target.directory, clock };
+  return older ? entries.map((each) => (each === older ? entry : each)) : [...entries, entry].slice(-REFUSED_CAP);
 }
 
 // The list as shown for a choice: `1. Repository: ...`, the other lines indented under it.
 function numberedTargets(list) {
-  return refusedTargets(list).map((entry, index) => `${index + 1}. ${targetLines(entry).split('\n').join('\n   ')}`).join('\n');
+  return refusedTargets(list).map((entry) => `${entry.number}. ${targetLines(entry).split('\n').join('\n   ')}`).join('\n');
 }
 
 // ------------------------------------------------------------------ the gate
@@ -1019,18 +1070,22 @@ function controlCall(hookPayload) {
 const VALID_CONTROL = 'Valid actions: status, init, on (sent at once); off, split [n], init-confirm (the user confirms each).';
 
 // The refused target an approval would grant, as { target }; else { why, list } saying why none is chosen.
-// Numbers are positions in the list, most recent first; the answer names the target in full, so a list that moved shows.
+// A choice is the number an entry was shown with, digits only; the answer names the target in full.
 function chooseRefused(state, choice) {
   const list = refusedTargets(state.refused);
   if (!list.length) return { why: 'nothing has been refused this session, so there is nothing to let through.', list };
   if (!choice && list.length > 1) return { why: `${list.length} creations were refused this session; choose one by its number:`, list };
-  const chosen = list[(choice ? Number(choice) : 1) - 1]; // not a number: undefined, so the list is shown
+  const chosen = choice ? /^\d+$/.test(choice) && list.find((entry) => entry.number === Number(choice)) : list[0];
   return chosen ? { target: chosen } : { why: `there is no number ${choice}; choose one of these:`, list };
 }
 
 function controlAnswer(control, hookPayload, sessionId) {
   const action = control.action;
-  if (![...READ_ONLY_ACTIONS, ...LOOSENING_ACTIONS].includes(action) || (control.choice && action !== 'split')) {
+  if (control.choice && action !== 'split' && [...READ_ONLY_ACTIONS, ...LOOSENING_ACTIONS].includes(action)) {
+    return preToolAnswer('deny', sections(`Not done: lastmile ${action} ${control.choice}`, 'Why: only split takes a number.',
+      `For Claude:\n  Send control ${action} alone, if that is what the user asked for.`));
+  }
+  if (![...READ_ONLY_ACTIONS, ...LOOSENING_ACTIONS].includes(action)) {
     return preToolAnswer('deny', sections(`Not done: lastmile has no action "${action}".`,
       'Valid actions:\n  status, init, on          sent at once\n  off, split, init-confirm  the user confirms each',
       'For Claude:\n  Pick the one the user asked for, or ask them which they mean.'));
@@ -1104,14 +1159,20 @@ function gate(hookPayload) {
 function unknownTarget(found, creation, sessionId) {
   if (found.refusal === 'ambiguous') {
     logDecision(sessionId, { decision: 'deny-ambiguous', target: '', kind: creation.kind });
-    return preToolAnswer('deny', sections(`Not created: ${creation.kind}`,
-      'Why: the call names a GitLab project_id and a GitHub owner and repo.\nFix: name the repository one way, then try again.'));
+    return preToolAnswer('deny', sections(`Not created: ${creation.kind}`, `Why: ${found.text}.\nFix: name it one way, then try again.`));
+  }
+  if (found.refusal === 'unreadable') {
+    logDecision(sessionId, { decision: 'deny-unreadable', target: '', kind: creation.kind });
+    return preToolAnswer('deny', sections(`Not created: ${creation.kind}`, `Why: ${found.text}.`,
+      'For Claude:\n  Use gh pr create (or a branch made with git), or POST to\n'
+      + '  repos/<owner>/<repo>/pulls or repos/<owner>/<repo>/git/refs, then try again.'));
   }
   logDecision(sessionId, { decision: 'deny-unresolved', target: '', directory: found.text, kind: creation.kind });
   return preToolAnswer('deny', sections(`Not created: ${creation.kind}`,
     `Why: it runs in a directory lastmile cannot resolve:\n  ${found.text}`,
     'For Claude:\n  Name the directory literally, as an existing path, in cd, pushd,\n'
-    + '  Set-Location or git -C (no variable, no substitution), then try again.'));
+    + '  Set-Location or git -C (no variable, no substitution), outside any\n'
+    + '  group or condition, joined to the creation by &&, then try again.'));
 }
 
 function decide(hookPayload, sessionId, creations) {
@@ -1602,4 +1663,4 @@ if (require.main === module && process.argv[2] === 'control') {
 
 module.exports = { main, ROLES, tokenize, splitStages, recognise, gate, record, stop, session, subagent, prompt, expand, skillCore,
   detectTestCommands, initRefusal, fingerprint, turnKey, loadState, updateState, openWork, runCommand, commonDirFrom, CORE_CHARACTER_CAP,
-  creationTarget, repositoryKey, branchKey, targetLines, targetFields, refusedTargets, withRefusal, numberedTargets };
+  creationTarget, repositoryKey, targetLines, targetFields, refusedTargets, withRefusal, numberedTargets };
